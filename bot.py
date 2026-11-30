@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """
 بوت تلجرام احترافي لنشر الرسائل في قنوات متعددة
-الإصدار: 4.0 - متوافق مع Python 3.13/3.14 + PTB 21.10
-مخصص لـ @Journalist_Gazan
+الإصدار: 5.0 FINAL
+- قناة أساسية مثبتة لا تُحذف
+- حفظ دائم عبر GitHub Gist (اختياري)
+- فحص تلقائي للقنوات
+- تشخيص أخطاء بالعربية
+- متوافق مع Python 3.13/3.14 + PTB 21.10
 """
 
 import os
@@ -16,6 +20,8 @@ from pathlib import Path
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from multiprocessing import Process
+
+import aiohttp
 
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
@@ -32,6 +38,9 @@ from telegram.constants import ParseMode
 BOT_TOKEN   = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID    = int(os.getenv("ADMIN_ID", "5152475824"))
 MY_CHANNEL  = os.getenv("MY_CHANNEL", "Journalist_Gazan").strip()
+GIST_ID     = os.getenv("GIST_ID", "").strip()
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+
 DATA_FILE   = Path("data.json")
 LOG_FILE    = Path("bot.log")
 MAX_RETRIES = 3
@@ -57,7 +66,7 @@ logger = logging.getLogger("ForwardBot")
 # ============ البيانات ============
 # ============================================================
 DEFAULT_DATA = {
-    "channels": [],
+    "channels": [MY_CHANNEL],
     "forced_channels": [],
     "admins": [ADMIN_ID],
     "last_message": None,
@@ -79,24 +88,86 @@ DEFAULT_DATA = {
     "log_channel": None,
 }
 
+# ============================================================
+# ============ GitHub Gist (حفظ دائم) ============
+# ============================================================
+async def load_data_from_gist():
+    if not GIST_ID or not GITHUB_TOKEN:
+        return None
+    try:
+        url = f"https://api.github.com/gists/{GIST_ID}"
+        headers = {"Authorization": f"token {GITHUB_TOKEN}"}
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=10) as r:
+                if r.status == 200:
+                    gist = await r.json()
+                    if "data.json" in gist.get("files", {}):
+                        content = gist["files"]["data.json"]["content"]
+                        return json.loads(content)
+    except Exception as e:
+        logger.error(f"فشل تحميل Gist: {e}")
+    return None
+
+async def save_data_to_gist(data: dict):
+    if not GIST_ID or not GITHUB_TOKEN:
+        return
+    try:
+        url = f"https://api.github.com/gists/{GIST_ID}"
+        headers = {
+            "Authorization": f"token {GITHUB_TOKEN}",
+            "Accept": "application/vnd.github.v3+json"
+        }
+        payload = {
+            "files": {
+                "data.json": {
+                    "content": json.dumps(data, ensure_ascii=False, indent=2)
+                }
+            }
+        }
+        async with aiohttp.ClientSession() as session:
+            async with session.patch(url, headers=headers, json=payload, timeout=10) as r:
+                if r.status != 200:
+                    logger.error(f"فشل حفظ Gist: {r.status}")
+    except Exception as e:
+        logger.error(f"فشل حفظ Gist: {e}")
+
+# ============================================================
+# ============ إدارة البيانات ============
+# ============================================================
 def load_data() -> dict:
+    data = json.loads(json.dumps(DEFAULT_DATA))
     if DATA_FILE.exists():
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                for k, v in DEFAULT_DATA.items():
-                    data.setdefault(k, v)
-                return data
+                saved = json.load(f)
+                for k, v in saved.items():
+                    data[k] = v
         except Exception as e:
             logger.error(f"خطأ في قراءة البيانات: {e}")
-    return json.loads(json.dumps(DEFAULT_DATA))
+    
+    # ✅ ضمان وجود قناتك دائماً
+    if MY_CHANNEL not in data["channels"]:
+        data["channels"].insert(0, MY_CHANNEL)
+    
+    for k, v in DEFAULT_DATA.items():
+        data.setdefault(k, v)
+    
+    return data
 
-def save_data(data: dict):
+def save_data(data: dict, sync_gist: bool = False):
     try:
         with open(DATA_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        logger.error(f"خطأ في الحفظ: {e}")
+        logger.error(f"خطأ في الحفظ المحلي: {e}")
+    
+    if sync_gist and GIST_ID and GITHUB_TOKEN:
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                loop.create_task(save_data_to_gist(data))
+        except:
+            pass
 
 # ============================================================
 # ============ مساعدات ============
@@ -152,6 +223,28 @@ def time_ago(iso_str: str) -> str:
     except:
         return "غير معروف"
 
+def analyze_error(error: str) -> str:
+    e = error.lower()
+    if "chat not found" in e:
+        return "القناة غير موجودة أو اليوزر خاطئ"
+    if "not enough rights" in e or "have no rights" in e:
+        return "البوت ليس لديه صلاحية النشر (اجعله أدمن + Post Messages)"
+    if "bot is not a member" in e:
+        return "البوت ليس عضواً في القناة (أضفه أدمن)"
+    if "chat_write_forbidden" in e:
+        return "الكتابة ممنوعة في القناة"
+    if "too many requests" in e or "flood" in e:
+        return "تجاوزت الحد (flood) - زد التأخير"
+    if "message is too long" in e:
+        return "الرسالة طويلة جداً"
+    if "channel_private" in e:
+        return "القناة خاصة"
+    if "forbidden" in e:
+        return "ممنوع - تحقق من الصلاحيات"
+    if "user is deactivated" in e:
+        return "الحساب معطل"
+    return error[:100] if error else "خطأ غير معروف"
+
 user_last_action = defaultdict(float)
 
 def rate_limited(user_id: int) -> bool:
@@ -177,6 +270,33 @@ async def check_subscription(user_id: int, context: ContextTypes.DEFAULT_TYPE):
     return True, None
 
 # ============================================================
+# ============ فحص القنوات ============
+# ============================================================
+async def check_all_channels(context, data: dict):
+    results = []
+    bot_id = context.bot.id
+    
+    for ch in data.get("channels", []):
+        try:
+            chat = await context.bot.get_chat(f"@{ch}")
+            member = await context.bot.get_chat_member(f"@{ch}", bot_id)
+            
+            if member.status not in ("administrator", "creator"):
+                results.append(f"⚠️ @{ch} — البوت ليس أدمن")
+                continue
+            
+            can_post = getattr(member, "can_post_messages", None)
+            if can_post is False:
+                results.append(f"⚠️ @{ch} — لا يملك صلاحية النشر")
+                continue
+            
+            results.append(f"✅ @{ch} — {chat.title}")
+        except Exception as e:
+            results.append(f"❌ @{ch} — {analyze_error(str(e))}")
+    
+    return results
+
+# ============================================================
 # ============ النشر ============
 # ============================================================
 async def publish_to_all(context, msg: dict, data: dict, exclude=None):
@@ -185,11 +305,21 @@ async def publish_to_all(context, msg: dict, data: dict, exclude=None):
     exclude = exclude or []
     delay = data.get("delay_between_channels", DELAY_BETWEEN)
     
+    if not data.get("channels"):
+        return 0, 0, ["⚠️ لا توجد قنوات مضافة"]
+    
+    # التأكد من وجود قناتك
+    if MY_CHANNEL not in data["channels"]:
+        data["channels"].insert(0, MY_CHANNEL)
+    
     for ch in data.get("channels", []):
         if ch in exclude:
             continue
         target = f"@{ch}"
         attempt = 0
+        channel_ok = False
+        last_error = ""
+        
         while attempt < MAX_RETRIES:
             try:
                 if msg.get("photo"):
@@ -223,23 +353,29 @@ async def publish_to_all(context, msg: dict, data: dict, exclude=None):
                         disable_web_page_preview=False
                     )
                 ok += 1
+                channel_ok = True
+                logger.info(f"✅ نجح النشر في @{ch}")
                 
                 if data.get("auto_delete_after", 0) > 0:
                     asyncio.create_task(auto_delete(context, target, sent.message_id, data["auto_delete_after"]))
                 break
             except Exception as e:
                 attempt += 1
+                last_error = str(e)
                 logger.error(f"[{attempt}/{MAX_RETRIES}] @{ch}: {e}")
-                if attempt >= MAX_RETRIES:
-                    fail += 1
-                    errors.append(f"@{ch}: {str(e)[:50]}")
-                else:
+                if attempt < MAX_RETRIES:
                     await asyncio.sleep(1.5)
+        
+        if not channel_ok:
+            fail += 1
+            reason = analyze_error(last_error)
+            errors.append(f"❌ @{ch}: {reason}")
+        
         await asyncio.sleep(delay)
     
     data["stats"]["success"] += ok
     data["stats"]["failed"] += fail
-    save_data(data)
+    save_data(data, sync_gist=True)
     return ok, fail, errors
 
 async def auto_delete(context, chat, message_id, seconds):
@@ -277,16 +413,19 @@ async def show_main_menu(update: Update, context, edit=True):
     data = load_data()
     user = update.effective_user
     
+    storage_status = "☁️ Gist" if (GIST_ID and GITHUB_TOKEN) else "💾 محلي"
+    
     text = (
         f"👋 أهلاً <b>{user.first_name}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🤖 <b>بوت النشر الاحترافي</b>\n\n"
-        f"📌 القناة: @{MY_CHANNEL}\n"
+        f"🤖 <b>بوت النشر الاحترافي v5.0</b>\n\n"
+        f"📌 القناة الأساسية: @{MY_CHANNEL}\n"
         f"👤 الأدمن: <code>{ADMIN_ID}</code>\n"
         f"📢 القنوات: <b>{len(data['channels'])}</b>\n"
         f"🔒 اشتراك إجباري: <b>{len(data['forced_channels'])}</b>\n"
         f"✏️ العلامة: <code>{data['watermark']}</code>\n"
         f"📊 المنشورات: <b>{format_number(data['stats']['total_posts'])}</b>\n"
+        f"💾 التخزين: <b>{storage_status}</b>\n"
         f"━━━━━━━━━━━━━━━━━━"
     )
     
@@ -297,10 +436,11 @@ async def show_main_menu(update: Update, context, edit=True):
          InlineKeyboardButton("⚙️ الإعدادات", callback_data="menu_settings")],
         [InlineKeyboardButton("📨 نشر رسالة محفوظة", callback_data="broadcast"),
          InlineKeyboardButton("📊 الإحصائيات", callback_data="stats")],
-        [InlineKeyboardButton("👥 إدارة الأدمن", callback_data="menu_admins"),
-         InlineKeyboardButton("📝 الكلمات الممنوعة", callback_data="menu_blacklist")],
-        [InlineKeyboardButton("📋 قناة اللوج", callback_data="menu_log"),
-         InlineKeyboardButton("🔄 تحديث", callback_data="home")],
+        [InlineKeyboardButton("🔍 فحص القنوات", callback_data="check_channels"),
+         InlineKeyboardButton("👥 إدارة الأدمن", callback_data="menu_admins")],
+        [InlineKeyboardButton("📝 الكلمات الممنوعة", callback_data="menu_blacklist"),
+         InlineKeyboardButton("📋 قناة اللوج", callback_data="menu_log")],
+        [InlineKeyboardButton("🔄 تحديث", callback_data="home")],
     ]
     
     markup = InlineKeyboardMarkup(kb)
@@ -332,6 +472,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await show_main_menu(update, context)
         return await q.answer(f"❌ لم تشترك في @{ch}", show_alert=True)
     
+    if action == "check_channels":
+        await q.edit_message_text("🔍 جاري الفحص...")
+        results = await check_all_channels(context, data)
+        txt = "🔍 <b>نتائج الفحص</b>\n\n" + "\n".join(results) if results else "⚠️ لا توجد قنوات"
+        kb = [[InlineKeyboardButton("🔙 رجوع", callback_data="menu_channels")]]
+        return await q.edit_message_text(txt, reply_markup=InlineKeyboardMarkup(kb), parse_mode=ParseMode.HTML)
+    
     if action == "menu_channels":
         return await show_channels_menu(update, context)
     
@@ -345,15 +492,25 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "del_channel_menu":
         if not data["channels"]:
             return await q.answer("لا توجد قنوات", show_alert=True)
-        kb = [[InlineKeyboardButton(f"❌ @{c}", callback_data=f"del_ch_{c}")] for c in data["channels"]]
+        kb = []
+        for c in data["channels"]:
+            if c.lower() == MY_CHANNEL.lower():
+                kb.append([InlineKeyboardButton(f"🔒 @{c} (أساسية)", callback_data="noop")])
+            else:
+                kb.append([InlineKeyboardButton(f"❌ @{c}", callback_data=f"del_ch_{c}")])
         kb.append([InlineKeyboardButton("🔙 رجوع", callback_data="menu_channels")])
         return await q.edit_message_text("اختر للحذف:", reply_markup=InlineKeyboardMarkup(kb))
     
+    if action == "noop":
+        return await q.answer("🔒 لا يمكن حذف القناة الأساسية", show_alert=True)
+    
     if action.startswith("del_ch_"):
         ch = action[7:]
+        if ch.lower() == MY_CHANNEL.lower():
+            return await q.answer("⛔ لا يمكن حذف القناة الأساسية!", show_alert=True)
         if ch in data["channels"]:
             data["channels"].remove(ch)
-            save_data(data)
+            save_data(data, sync_gist=True)
         await q.answer(f"✅ حُذفت @{ch}", show_alert=True)
         return await show_channels_menu(update, context)
     
@@ -362,10 +519,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if action == "add_forced":
         context.user_data["state"] = "wait_forced"
-        return await q.edit_message_text(
-            "🔒 <b>أرسل يوزر قناة الاشتراك الإجباري</b>",
-            parse_mode=ParseMode.HTML
-        )
+        return await q.edit_message_text("🔒 <b>أرسل يوزر قناة الاشتراك الإجباري</b>", parse_mode=ParseMode.HTML)
     
     if action == "del_forced_menu":
         if not data["forced_channels"]:
@@ -378,7 +532,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ch = action[7:]
         if ch in data["forced_channels"]:
             data["forced_channels"].remove(ch)
-            save_data(data)
+            save_data(data, sync_gist=True)
         await q.answer(f"✅ حُذفت @{ch}", show_alert=True)
         return await show_forced_menu(update, context)
     
@@ -408,17 +562,17 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if action == "toggle_links":
         data["auto_replace_links"] = not data.get("auto_replace_links", True)
-        save_data(data)
+        save_data(data, sync_gist=True)
         return await q.answer(f"{'✅' if data['auto_replace_links'] else '❌'}", show_alert=True)
     
     if action == "toggle_users":
         data["auto_replace_usernames"] = not data.get("auto_replace_usernames", True)
-        save_data(data)
+        save_data(data, sync_gist=True)
         return await q.answer(f"{'✅' if data['auto_replace_usernames'] else '❌'}", show_alert=True)
     
     if action == "toggle_signature":
         data["append_watermark"] = not data.get("append_watermark", True)
-        save_data(data)
+        save_data(data, sync_gist=True)
         return await q.answer(f"{'✅' if data['append_watermark'] else '❌'}", show_alert=True)
     
     if action == "menu_settings":
@@ -426,7 +580,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"⚙️ <b>الإعدادات</b>\n\n"
             f"⏱️ التأخير: <b>{data.get('delay_between_channels', 0.5)}s</b>\n"
             f"🗑️ حذف تلقائي: <b>{data.get('auto_delete_after', 0)}s</b>\n"
-            f"🟢 الحالة: <b>{'مفعّل' if data['enabled'] else 'متوقف'}</b>"
+            f"🟢 الحالة: <b>{'مفعّل' if data['enabled'] else 'متوقف'}</b>\n"
+            f"💾 Gist: <b>{'مفعّل ✅' if (GIST_ID and GITHUB_TOKEN) else 'معطّل ❌'}</b>"
         )
         kb = [
             [InlineKeyboardButton("⏱️ تغيير التأخير", callback_data="set_delay")],
@@ -438,7 +593,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if action == "set_delay":
         context.user_data["state"] = "wait_delay"
-        return await q.edit_message_text("⏱️ أرسل التأخير بالثواني (مثال: 0.5):")
+        return await q.edit_message_text("⏱️ أرسل التأخير بالثواني:")
     
     if action == "set_autodelete":
         context.user_data["state"] = "wait_autodelete"
@@ -446,7 +601,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if action == "toggle_enabled":
         data["enabled"] = not data["enabled"]
-        save_data(data)
+        save_data(data, sync_gist=True)
         return await q.edit_message_text(f"{'✅ مفعّل' if data['enabled'] else '⏸️ متوقف'}")
     
     if action == "stats":
@@ -478,7 +633,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ok, fail, errs = await publish_to_all(context, data["last_message"], data)
         txt = f"✅ <b>تم النشر</b>\n\n✔️ نجح: <b>{ok}</b>\n❌ فشل: <b>{fail}</b>"
         if errs:
-            txt += "\n\n<b>أخطاء:</b>\n" + "\n".join(errs[:5])
+            txt += "\n\n<b>أخطاء:</b>\n" + "\n".join(errs[:10])
         kb = [[InlineKeyboardButton("🔙 رجوع", callback_data="home")]]
         return await q.edit_message_text(txt, reply_markup=InlineKeyboardMarkup(kb), parse_mode=ParseMode.HTML)
     
@@ -507,7 +662,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         aid = int(action[8:])
         if aid in data["admins"] and aid != ADMIN_ID:
             data["admins"].remove(aid)
-            save_data(data)
+            save_data(data, sync_gist=True)
         await q.answer("✅ تم", show_alert=True)
         return await q.edit_message_text("✅ تم الحذف")
     
@@ -528,7 +683,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if action == "clear_words":
         data["blacklist_words"] = []
-        save_data(data)
+        save_data(data, sync_gist=True)
         return await q.answer("✅ تم المسح", show_alert=True)
     
     if action == "menu_log":
@@ -547,7 +702,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if action == "clear_log":
         data["log_channel"] = None
-        save_data(data)
+        save_data(data, sync_gist=True)
         return await q.answer("✅ تم", show_alert=True)
 
 async def show_channels_menu(update, context):
@@ -555,10 +710,17 @@ async def show_channels_menu(update, context):
     data = load_data()
     chs = data["channels"]
     txt = f"📢 <b>قنوات النشر</b> ({len(chs)})\n\n"
-    txt += "\n".join([f"• @{c}" for c in chs]) if chs else "لا توجد قنوات"
+    for c in chs:
+        if c.lower() == MY_CHANNEL.lower():
+            txt += f"• 🔒 @{c} <i>(أساسية - لا تُحذف)</i>\n"
+        else:
+            txt += f"• @{c}\n"
+    if not chs:
+        txt += "لا توجد قنوات"
     kb = [
         [InlineKeyboardButton("➕ إضافة قناة", callback_data="add_channel")],
         [InlineKeyboardButton("🗑️ حذف قناة", callback_data="del_channel_menu")],
+        [InlineKeyboardButton("🔍 فحص القنوات", callback_data="check_channels")],
         [InlineKeyboardButton("🔙 رجوع", callback_data="home")],
     ]
     await q.edit_message_text(txt, reply_markup=InlineKeyboardMarkup(kb), parse_mode=ParseMode.HTML)
@@ -599,7 +761,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if ch in data["channels"]:
             return await update.message.reply_text(f"⚠️ @{ch} موجودة")
         data["channels"].append(ch)
-        save_data(data)
+        save_data(data, sync_gist=True)
         context.user_data["state"] = None
         return await update.message.reply_text(f"✅ أُضيفت @{ch}")
     
@@ -607,19 +769,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ch = clean_username(text)
         if ch and ch not in data["forced_channels"]:
             data["forced_channels"].append(ch)
-            save_data(data)
+            save_data(data, sync_gist=True)
         context.user_data["state"] = None
         return await update.message.reply_text(f"✅ أُضيفت @{ch}")
     
     if state == "wait_watermark":
         data["watermark"] = text.strip()
-        save_data(data)
+        save_data(data, sync_gist=True)
         context.user_data["state"] = None
         return await update.message.reply_text(f"✅ العلامة: {text}")
     
     if state == "wait_signature":
         data["signature"] = text.strip()
-        save_data(data)
+        save_data(data, sync_gist=True)
         context.user_data["state"] = None
         return await update.message.reply_text(f"✅ التوقيع: {text}")
     
@@ -628,7 +790,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             aid = int(text.strip())
             if aid not in data["admins"]:
                 data["admins"].append(aid)
-                save_data(data)
+                save_data(data, sync_gist=True)
             context.user_data["state"] = None
             return await update.message.reply_text(f"✅ أُضيف الأدمن {aid}")
         except:
@@ -638,14 +800,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         w = text.strip().lower()
         if w and w not in data["blacklist_words"]:
             data["blacklist_words"].append(w)
-            save_data(data)
+            save_data(data, sync_gist=True)
         context.user_data["state"] = None
         return await update.message.reply_text(f"✅ الكلمة: {w}")
     
     if state == "wait_delay":
         try:
             data["delay_between_channels"] = float(text.strip())
-            save_data(data)
+            save_data(data, sync_gist=True)
             context.user_data["state"] = None
             return await update.message.reply_text(f"✅ التأخير: {data['delay_between_channels']}s")
         except:
@@ -654,7 +816,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state == "wait_autodelete":
         try:
             data["auto_delete_after"] = int(text.strip())
-            save_data(data)
+            save_data(data, sync_gist=True)
             context.user_data["state"] = None
             return await update.message.reply_text(f"✅ الحذف: {data['auto_delete_after']}s")
         except:
@@ -663,7 +825,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state == "wait_log":
         ch = clean_username(text)
         data["log_channel"] = ch
-        save_data(data)
+        save_data(data, sync_gist=True)
         context.user_data["state"] = None
         return await update.message.reply_text(f"✅ اللوج: @{ch}")
     
@@ -691,17 +853,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     data["last_message"] = msg_data
     data["stats"]["total_posts"] += 1
-    save_data(data)
+    save_data(data, sync_gist=True)
     
     if not data["channels"]:
-        return await update.message.reply_text("⚠️ لا توجد قنوات. أضف قناة أولاً.")
+        return await update.message.reply_text("⚠️ لا توجد قنوات.")
     
     status_msg = await update.message.reply_text("⏳ جاري النشر...")
     ok, fail, errs = await publish_to_all(context, msg_data, data)
     
-    txt = f"✅ <b>تم النشر</b>\n\n✔️ نجح: <b>{ok}</b>\n❌ فشل: <b>{fail}</b>"
-    if errs:
-        txt += "\n\n<b>أخطاء:</b>\n" + "\n".join(errs[:5])
+    if fail == 0 and ok > 0:
+        txt = f"✅ <b>تم النشر بنجاح</b>\n\n✔️ نجح في: <b>{ok}</b> قناة"
+    elif ok == 0:
+        txt = f"❌ <b>فشل النشر</b>\n\n❌ فشل: <b>{fail}</b>\n\n<b>الأسباب:</b>\n" + "\n".join(errs[:10])
+    else:
+        txt = f"⚠️ <b>نشر جزئي</b>\n\n✔️ نجح: <b>{ok}</b>\n❌ فشل: <b>{fail}</b>\n\n<b>أخطاء:</b>\n" + "\n".join(errs[:10])
     
     await status_msg.edit_text(txt, parse_mode=ParseMode.HTML)
     
@@ -709,7 +874,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_message(
                 f"@{data['log_channel']}",
-                f"📝 <b>منشور جديد</b>\n✅ {ok} | ❌ {fail}\n🕐 {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+                f"📝 <b>تقرير النشر</b>\n✅ نجح: {ok} | ❌ فشل: {fail}\n🕐 {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+                + ("\n\n" + "\n".join(errs[:5]) if errs else ""),
                 parse_mode=ParseMode.HTML
             )
         except:
@@ -750,10 +916,9 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 # ============================================================
-# ============ خادم Ping (process منفصل) ============
+# ============ خادم Ping ============
 # ============================================================
 def _run_ping_server(port):
-    """يعمل في process منفصل — لا يؤثر على asyncio"""
     class PingHandler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
@@ -768,7 +933,7 @@ def _run_ping_server(port):
     try:
         server = HTTPServer(("0.0.0.0", port), PingHandler)
         server.serve_forever()
-    except Exception as e:
+    except:
         pass
 
 def keep_alive():
@@ -782,6 +947,18 @@ def keep_alive():
 # ============ التشغيل ============
 # ============================================================
 async def post_init(app: Application):
+    # تحميل من Gist عند البدء
+    if GIST_ID and GITHUB_TOKEN:
+        remote = await load_data_from_gist()
+        if remote:
+            for k, v in remote.items():
+                if k == "channels":
+                    if MY_CHANNEL not in v:
+                        v.insert(0, MY_CHANNEL)
+                DEFAULT_DATA[k] = v
+            save_data(DEFAULT_DATA)
+            logger.info("✅ تم تحميل البيانات من Gist")
+    
     try:
         await app.bot.set_my_commands([
             BotCommand("start", "لوحة التحكم"),
@@ -792,24 +969,22 @@ async def post_init(app: Application):
         ])
     except Exception as e:
         logger.warning(f"set_my_commands: {e}")
+    
     logger.info("✅ البوت جاهز!")
 
 def main():
     if not BOT_TOKEN:
-        logger.error("❌ BOT_TOKEN غير موجود في متغيرات البيئة!")
+        logger.error("❌ BOT_TOKEN غير موجود!")
         return
     
-    # ✅ إصلاح Python 3.14: إنشاء event loop يدوياً
     try:
         asyncio.get_event_loop()
     except RuntimeError:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
     
-    # خادم ping في process منفصل
     keep_alive()
     
-    # بناء التطبيق
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     
     app.add_handler(CommandHandler("start", start))
@@ -822,11 +997,7 @@ def main():
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
     
     logger.info("🚀 تشغيل البوت (polling)...")
-    
-    app.run_polling(
-        drop_pending_updates=True,
-        allowed_updates=Update.ALL_TYPES,
-    )
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()
