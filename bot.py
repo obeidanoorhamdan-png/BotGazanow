@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 بوت تلجرام احترافي لنشر الرسائل في قنوات متعددة
-الإصدار: 3.0 - متوافق مع PTB 21.10 و Python 3.13/3.14
+الإصدار: 4.0 - متوافق مع Python 3.13/3.14 + PTB 21.10
 مخصص لـ @Journalist_Gazan
 """
 
@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import threading
+from multiprocessing import Process
 
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
@@ -273,7 +273,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     await show_main_menu(update, context, edit=False)
 
-async def show_main_menu(update, context, edit=True):
+async def show_main_menu(update: Update, context, edit=True):
     data = load_data()
     user = update.effective_user
     
@@ -667,12 +667,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["state"] = None
         return await update.message.reply_text(f"✅ اللوج: @{ch}")
     
-    # فحص الكلمات الممنوعة
     for word in data.get("blacklist_words", []):
         if word in text.lower():
             return await update.message.reply_text(f"⛔ كلمة ممنوعة: {word}")
     
-    # بناء الرسالة
     msg_data = {
         "text": add_signature(replace_links(text, data), data) if text else None,
         "caption": None, "photo": None, "video": None, "document": None, "audio": None,
@@ -752,27 +750,33 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 # ============================================================
-# ============ خادم Ping ============
+# ============ خادم Ping (process منفصل) ============
 # ============================================================
-class PingHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"Bot is alive!")
-    def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
-    def log_message(self, *args): pass
+def _run_ping_server(port):
+    """يعمل في process منفصل — لا يؤثر على asyncio"""
+    class PingHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"Bot is alive!")
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+        def log_message(self, *args): pass
+    
+    try:
+        server = HTTPServer(("0.0.0.0", port), PingHandler)
+        server.serve_forever()
+    except Exception as e:
+        pass
 
 def keep_alive():
     port = int(os.getenv("PORT", 10000))
-    try:
-        server = HTTPServer(("0.0.0.0", port), PingHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        logger.info(f"✅ Ping server on :{port}")
-    except OSError as e:
-        logger.warning(f"⚠️ Ping server فشل: {e}")
+    p = Process(target=_run_ping_server, args=(port,), daemon=True)
+    p.start()
+    logger.info(f"✅ Ping server on :{port}")
+    time.sleep(1)
 
 # ============================================================
 # ============ التشغيل ============
@@ -795,9 +799,17 @@ def main():
         logger.error("❌ BOT_TOKEN غير موجود في متغيرات البيئة!")
         return
     
-    # خادم ping للـ health check
+    # ✅ إصلاح Python 3.14: إنشاء event loop يدوياً
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    
+    # خادم ping في process منفصل
     keep_alive()
     
+    # بناء التطبيق
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     
     app.add_handler(CommandHandler("start", start))
@@ -809,21 +821,12 @@ def main():
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
     
-    WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
-    PORT = int(os.getenv("PORT", 10000))
+    logger.info("🚀 تشغيل البوت (polling)...")
     
-    logger.info("🚀 تشغيل البوت...")
-    
-    if WEBHOOK_URL:
-        app.run_webhook(
-            listen="0.0.0.0",
-            port=PORT,
-            url_path=BOT_TOKEN,
-            webhook_url=f"{WEBHOOK_URL.rstrip('/')}/{BOT_TOKEN}",
-            drop_pending_updates=True,
-        )
-    else:
-        app.run_polling(drop_pending_updates=True)
+    app.run_polling(
+        drop_pending_updates=True,
+        allowed_updates=Update.ALL_TYPES,
+    )
 
 if __name__ == "__main__":
     main()
