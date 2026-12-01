@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-بوت نشر الأخبار لحظة بلحظة - الإصدار 7.1 (Userbot / Telethon)
+بوت نشر الأخبار لحظة بلحظة - الإصدار 7.3
+Rich Messages + Premium Emojis + حذف كل الإيموجي العادي من المنشورات
 """
 
 import os
@@ -12,6 +13,7 @@ import html as pyhtml
 import hashlib
 import asyncio
 import logging
+import unicodedata
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -24,12 +26,12 @@ from telethon.extensions import html as tl_html
 # ============================================================
 # الإعدادات (متغيرات البيئة)
 # ============================================================
-API_ID = int(os.getenv("API_ID", "") or 0)
+API_ID = int(os.getenv("API_ID", "0") or 0)
 API_HASH = os.getenv("API_HASH", "").strip()
 SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 TARGET = os.getenv("TARGET_CHANNEL", "Journalist_Gazan").strip().lstrip("@")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "5152475824") or 0)
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 GIST_ID = os.getenv("GIST_ID", "").strip()
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
@@ -47,6 +49,128 @@ logging.basicConfig(
 logging.getLogger("telethon").setLevel(logging.WARNING)
 log = logging.getLogger("NewsBot")
 
+
+# ============================================================
+# كتالوج الإيموجي البريميوم (اختياري — يعمل فقط لو BOT_TOKEN مضبوط)
+# ============================================================
+PREMIUM_EMOJI = {
+    "megaphone":  ("5424818078833715060", "📣"),
+    "check":      ("5206607081334906820", "✔"),
+    "x":          ("5210952531676504517", "✖"),
+    "bell":       ("5458603043203327669", "🔔"),
+    "pin":        ("5397782960512444700", "📌"),
+    "info":       ("5334544901428229844", "ℹ"),
+    "gear":       ("5341715473882955310", "⚙"),
+    "chart":      ("5231200819986047254", "📊"),
+    "star":       ("5438496463044752972", "⭐"),
+    "flame":      ("5424972470023104089", "🔥"),
+    "link":       ("5271604874419647061", "🔗"),
+    "lock":       ("5296369303661067030", "🔒"),
+    "trash":      ("5445267414562389170", "🗑"),
+    "plus":       ("5397916757333654639", "➕"),
+    "pause":      ("5359543311897998264", "⏸"),
+    "play":       ("5348125953090403204", "▶"),
+    "loading":    ("5386367538735104399", "⏳"),
+    "globe":      ("5447410659077661506", "🌐"),
+    "calendar":   ("5413879192267805083", "📅"),
+    "warn":       ("5447644880824181073", "⚠"),
+    "question":   ("5436113877181941026", "❓"),
+    "shield":     ("5251203410396458957", "🛡"),
+    "diamond":    ("5427168083074628963", "💎"),
+    "crown":      ("5217822164362739968", "👑"),
+    "party":      ("5461151367559141950", "🎉"),
+    "siren":      ("5395695537687123235", "🚨"),
+    "home":       ("5416041192905265756", "🏠"),
+    "envelope":   ("5253742260054409879", "✉"),
+}
+
+
+def ce(key: str) -> str:
+    """وسم إيموجي بريميوم — يُستدعى فقط داخل HTML rich."""
+    if not PREMIUM and not BOT_TOKEN:
+        return ""
+    item = PREMIUM_EMOJI.get(key)
+    if not item:
+        return ""
+    eid, fallback = item
+    return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
+
+
+# ============================================================
+# Rich Messages helpers (Bot API 10.3+)
+# ============================================================
+RICH_API = "https://api.telegram.org/bot{token}/{method}"
+_BOT_SESSION: aiohttp.ClientSession | None = None
+
+
+async def _get_session() -> aiohttp.ClientSession:
+    global _BOT_SESSION
+    if _BOT_SESSION is None or _BOT_SESSION.closed:
+        _BOT_SESSION = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+    return _BOT_SESSION
+
+
+async def rich_api(token: str, method: str, **params):
+    s = await _get_session()
+    url = RICH_API.format(token=token, method=method)
+    async with s.post(url, json=params) as r:
+        return await r.json()
+
+
+def _rich_html(html_text: str, media=None) -> dict:
+    rm = {"html": html_text}
+    if media:
+        rm["media"] = media
+    return rm
+
+
+async def send_rich(chat_id, html_text, reply_markup=None, media=None, **kw):
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN مطلوب لـ Rich Messages")
+    p = {"chat_id": chat_id, "rich_message": _rich_html(html_text, media)}
+    if reply_markup:
+        p["reply_markup"] = reply_markup
+    p.update(kw)
+    res = await rich_api(BOT_TOKEN, "sendRichMessage", **p)
+    if not res.get("ok"):
+        log.warning(f"sendRichMessage فشل: {res.get('description')}")
+    return res
+
+
+# ============================================================
+# حذف كل الإيموجي العادي
+# ============================================================
+EMOJI_RE = re.compile(
+    "["
+    "\U0001F000-\U0001FAFF"
+    "\u2600-\u27BF"
+    "\u2B00-\u2BFF"
+    "\u2300-\u23FF"
+    "\u2190-\u21FF"
+    "\u2900-\u297F"
+    "\u00A9\u00AE\u203C\u2049\u2122\u2139\u3030\u303D\u3297\u3299"
+    "\uFE0F\u200D"
+    "\u20E3"
+    "\U0001F1E6-\U0001F1FF"
+    "\U000E0020-\U000E007F"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def strip_emoji(text: str) -> str:
+    """يحذف كل الإيموجي العادي (Unicode) من النص، مع تنظيف الفراغات."""
+    if not text:
+        return text
+    cleaned = EMOJI_RE.sub("", text)
+    # إزالة رموز variation selector / ZWJ المتبقية
+    cleaned = cleaned.replace("\ufe0f", "").replace("\u200d", "")
+    # تنظيف الفراغات المزدوجة التي خلفها الحذف
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 # ============================================================
 # الحالة
 # ============================================================
@@ -54,12 +178,13 @@ DEFAULT = {
     "sources": {},
     "baseline": {},
     "seen": {},
-    "signature": f"📢 @{TARGET}",
+    "signature": f"@{TARGET}",
     "append_signature": True,
     "blacklist": [],
     "enabled": True,
     "dedup": True,
-    "stats": {"posted": 0, "skipped": 0, "errors": 0, "since": datetime.now().isoformat()},
+    "stats": {"posted": 0, "skipped": 0, "errors": 0,
+              "since": datetime.now().isoformat()},
 }
 DATA: dict = {}
 DIRTY = False
@@ -187,10 +312,77 @@ def norm_hash(plain: str):
 
 
 # ============================================================
+# تحويل نص خام إلى HTML غني
+# ============================================================
+KNOWN_TAGS = re.compile(
+    r"</?(b|i|u|s|code|pre|a|mark|blockquote|h[1-6]|p|ul|ol|li|details|summary|"
+    r"table|tr|td|th|figure|figcaption|tg-emoji|tg-spoiler)\b",
+    re.I,
+)
+
+
+def to_rich_html(raw_html_or_text: str) -> str:
+    """يحوّل نصاً (قد يحتوي وسوم Telethon) إلى HTML غني منظّم، مع حذف أي إيموجي عادي."""
+    if not raw_html_or_text:
+        return ""
+    body = raw_html_or_text
+    if not KNOWN_TAGS.search(body):
+        body = pyhtml.escape(body)
+
+    # حذف الإيموجي العادي من داخل النص المرئي فقط (وليس من tg-emoji fallback)
+    # نستخدم حيلة: نستبدل وسوم tg-emoji بمؤقتات قبل الحذف ثم نعيدها
+    saved = []
+    def _save(m):
+        saved.append(m.group(0))
+        return f"\x01{len(saved)-1}\x01"
+    body = re.sub(r"<tg-emoji\b[^>]*>.*?</tg-emoji>", _save, body, flags=re.S | re.I)
+    body = strip_emoji(body)
+    def _restore(m):
+        return saved[int(m.group(1))]
+    body = re.sub(r"\x01(\d+)\x01", _restore, body)
+
+    lines = [ln.strip() for ln in body.split("\n")]
+    blocks: list[str] = []
+    i, n = 0, len(lines)
+    while i < n:
+        ln = lines[i]
+        if not ln:
+            i += 1
+            continue
+        bare = re.sub(r"<[^>]+>", "", ln)
+        if len(bare) <= 80 and not re.search(r"[.!؟?]$", bare) and i + 1 < n and lines[i + 1].strip():
+            blocks.append(f"<h2>{ln}</h2>")
+            i += 1
+            continue
+        if re.match(r"^[\-\•\*]\s+", ln):
+            items = []
+            while i < n and re.match(r"^[\-\•\*]\s+", lines[i].strip()):
+                items.append(f'<li><p>{re.sub(r"^[\-\•\*]\s+", "", lines[i].strip())}</p></li>')
+                i += 1
+            blocks.append("<ul>" + "".join(items) + "</ul>")
+            continue
+        if re.match(r"^\d+[\.\)]\s+", ln):
+            items = []
+            while i < n and re.match(r"^\d+[\.\)]\s+", lines[i].strip()):
+                items.append(f'<li><p>{re.sub(r"^\d+[\.\)]\s+", "", lines[i].strip())}</p></li>')
+                i += 1
+            blocks.append("<ol>" + "".join(items) + "</ol>")
+            continue
+        para = [ln]
+        i += 1
+        while i < n and lines[i].strip() and not re.match(r"^[\-\•\*]\s+|^\d+[\.\)]\s+", lines[i]):
+            para.append(lines[i].strip())
+            i += 1
+        blocks.append("<p>" + " ".join(para) + "</p>")
+
+    return "".join(blocks) if blocks else f"<p>{body}</p>"
+
+
+# ============================================================
 # الإرسال
 # ============================================================
 async def safe(fn, tries=4):
-    for i in range(tries):
+    for _ in range(tries):
         try:
             return await fn()
         except errors.FloodWaitError as e:
@@ -199,33 +391,37 @@ async def safe(fn, tries=4):
         except (ConnectionError, asyncio.TimeoutError) as e:
             log.warning(f"اتصال: {e}")
             await asyncio.sleep(3)
+        except errors.RPCError as e:
+            log.error(f"RPC: {e}")
+            return None
     return await fn()
 
 
-async def send_text(html_text):
+async def _tg_send(html_text: str):
+    """إرسال Telethon احتياطي (بعد حذف الإيموجي العادي)."""
     return await safe(lambda: client.send_message(
         TARGET_ENT, html_text[:4096], parse_mode="html", link_preview=False))
 
 
-async def send_media(msgs, caption_html):
+async def _tg_send_media(msgs, caption_html: str):
     files = msgs if len(msgs) > 1 else msgs[0]
-    caps = [caption_html] + [""] * (len(msgs) - 1) if len(msgs) > 1 else caption_html
+    caps = ([caption_html] + [""] * (len(msgs) - 1)) if len(msgs) > 1 else caption_html
     try:
         await safe(lambda: client.send_file(TARGET_ENT, files, caption=caps, parse_mode="html"))
     except Exception as e:
-        log.warning(f"إرسال مباشر فشل ({e}) → رفع يدوي")
+        log.warning(f"إرسال وسائط فشل ({e}) → رفع يدوي")
         temp_files = []
         try:
             for m in msgs:
                 if m.file and m.file.size and m.file.size > 45 * 1024 * 1024:
-                    log.warning("تخطي ملف أكبر من 45MB لحماية ذاكرة السيرفر")
+                    log.warning("تخطي ملف > 45MB")
                     continue
                 path = await client.download_media(m, file="/tmp/")
                 if path:
                     temp_files.append(path)
             if not temp_files:
                 if caption_html:
-                    await send_text(caption_html)
+                    await _tg_send(caption_html)
                 return
             single = len(temp_files) == 1
             await safe(lambda: client.send_file(
@@ -233,14 +429,60 @@ async def send_media(msgs, caption_html):
                 temp_files if not single else temp_files[0],
                 caption=caps if not single else caption_html,
                 parse_mode="html",
-                voice_note=bool(msgs[0].voice) if single else False,
-                video_note=bool(msgs[0].video_note) if single else False,
-                supports_streaming=True,
             ))
         finally:
             for p in temp_files:
                 if os.path.exists(p):
                     os.remove(p)
+
+
+async def send_text(html_text: str):
+    """يحاول Rich أولاً، ثم Telethon كـ fallback. كل الإيموجي العادي محذوف مسبقاً."""
+    rich = to_rich_html(html_text)
+    if BOT_TOKEN:
+        try:
+            res = await send_rich(f"@{TARGET}", rich)
+            if res.get("ok"):
+                return res
+            log.warning(f"Rich فشل ({res.get('description')}) → fallback")
+        except Exception as e:
+            log.warning(f"Rich استثناء ({e}) → fallback")
+    return await _tg_send(html_text)
+
+
+async def send_media(msgs, caption_html: str):
+    """محاولة Rich media، ثم Telethon."""
+    if not BOT_TOKEN:
+        return await _tg_send_media(msgs, caption_html)
+
+    media_items = []
+    html_media_blocks = []
+    for idx, m in enumerate(msgs):
+        mid = f"m{idx}"
+        try:
+            if getattr(m, "photo", None):
+                media_items.append({"id": mid, "media": {"type": "photo", "media": str(m.photo.id)}})
+                html_media_blocks.append(f'<figure><img src="tg://photo?id={mid}"/></figure>')
+            elif getattr(m, "video", None):
+                media_items.append({"id": mid, "media": {"type": "video", "media": str(m.video.id)}})
+                html_media_blocks.append(f'<figure><video src="tg://video?id={mid}"/></figure>')
+            elif getattr(m, "document", None):
+                media_items.append({"id": mid, "media": {"type": "document", "media": str(m.document.id)}})
+                html_media_blocks.append(f'<figure><a href="tg://document?id={mid}">document</a></figure>')
+        except Exception:
+            continue
+
+    if media_items:
+        cap = to_rich_html(caption_html) if caption_html else ""
+        rich_html = "".join(html_media_blocks) + (f"<p>{cap}</p>" if cap else "")
+        try:
+            res = await send_rich(f"@{TARGET}", rich_html, media=media_items)
+            if res.get("ok"):
+                return res
+            log.warning(f"Rich media فشل ({res.get('description')}) → fallback")
+        except Exception as e:
+            log.warning(f"Rich media استثناء ({e}) → fallback")
+    return await _tg_send_media(msgs, caption_html)
 
 
 async def publish(chat_id, msgs):
@@ -258,6 +500,8 @@ async def publish(chat_id, msgs):
     if text_msg:
         h = tl_html.unparse(text_msg.raw_text, text_msg.entities or [])
         html_text = clean_html(h)
+        # حذف الإيموجي العادي من النص الخام قبل أي شيء
+        html_text = strip_emoji(html_text)
 
     media_msgs = [
         m for m in msgs
@@ -282,8 +526,10 @@ async def publish(chat_id, msgs):
                 return
             RECENT_HASHES[hh] = now
 
-    sig = DATA["signature"] if DATA["append_signature"] else ""
+    sig_raw = DATA["signature"] if DATA["append_signature"] else ""
+    sig = strip_emoji(sig_raw) if sig_raw else ""
     final = (html_text + ("\n\n" + sig if sig else "")).strip() if html_text else sig
+    final = strip_emoji(final)
 
     limit = 4096 if PREMIUM else 1024
     if media_msgs:
@@ -299,7 +545,7 @@ async def publish(chat_id, msgs):
     DATA["stats"]["posted"] += 1
     mark_dirty()
     src = DATA["sources"].get(str(chat_id), {}).get("title", chat_id)
-    log.info(f"✅ نُشر من: {src}")
+    log.info(f"نُشر من: {src}")
 
 
 async def handle_group(chat_id, msgs):
@@ -343,7 +589,6 @@ async def on_album(ev):
 
 
 async def poller():
-    """فحص احتياطي: يلتقط أي رسالة فاتتها الأحداث."""
     while True:
         await asyncio.sleep(POLL_SECONDS)
         try:
@@ -374,7 +619,7 @@ async def poller():
 
 
 # ============================================================
-# إدارة المصادر والأوامر
+# إدارة المصادر
 # ============================================================
 async def resolve_and_join(token: str):
     token = token.strip().strip(",;")
@@ -401,54 +646,65 @@ async def resolve_and_join(token: str):
 
 async def add_source(ent) -> str:
     if not isinstance(ent, (types.Channel, types.Chat)):
-        return "❌ هذا ليس قناة/مجموعة"
+        return "هذا ليس قناة/مجموعة"
     pid = utils.get_peer_id(ent)
     key = str(pid)
     title = getattr(ent, "title", str(pid))
     if getattr(ent, "username", None) and ent.username.lower() == TARGET.lower():
-        return "⛔ لا يمكن إضافة قناتك الخاصة كمصدر"
+        return "لا يمكن إضافة قناتك الخاصة كمصدر"
     if key in DATA["sources"]:
-        return f"⚠️ موجودة مسبقاً: {pyhtml.escape(title)}"
+        return f"موجودة مسبقاً: {pyhtml.escape(title)}"
     last = await client.get_messages(ent, limit=1)
     DATA["baseline"][key] = last[0].id if last else 0
     DATA["sources"][key] = {"title": title, "username": getattr(ent, "username", None)}
     mark_dirty()
-    return f"✅ أُضيفت: <b>{pyhtml.escape(title)}</b>"
+    return f"أُضيفت: <b>{pyhtml.escape(title)}</b>"
 
 
 HELP = (
-    "📖 <b>الأوامر</b>\n\n"
-    "• أرسل يوزر/رابط قناة بعد <code>/add</code> (يمكن عدة قنوات)\n"
-    "• أو <b>أعد توجيه</b> أي رسالة من القناة إلى هنا\n"
-    "• <code>/remove 2</code> أو <code>/remove @user</code>\n"
-    "• <code>/list</code> قائمة المصادر\n"
-    "• <code>/status</code> الحالة والإحصائيات\n"
-    "• <code>/pause</code> / <code>/resume</code> إيقاف/تشغيل\n"
-    "• <code>/sig نص</code> تغيير التوقيع | <code>/sigoff</code> | <code>/sigon</code>\n"
-    "• <code>/block كلمة</code> | <code>/unblock كلمة</code> | <code>/blocks</code>\n"
-    "• <code>/dedup on|off</code> منع تكرار الأخبار\n"
-    "• <code>/test</code> نشر رسالة تجريبية"
+    "<h2>الأوامر</h2>"
+    "<p>أرسل يوزر/رابط قناة بعد <code>/add</code> (يمكن عدة قنوات). "
+    "أو أعد توجيه أي رسالة من القناة إلى هنا.</p>"
+    "<ul>"
+    "<li><p><code>/remove 2</code> أو <code>/remove @user</code></p></li>"
+    "<li><p><code>/list</code> قائمة المصادر</p></li>"
+    "<li><p><code>/status</code> الحالة والإحصائيات</p></li>"
+    "<li><p><code>/pause</code> / <code>/resume</code> إيقاف/تشغيل</p></li>"
+    "<li><p><code>/sig نص</code> تغيير التوقيع | <code>/sigoff</code> | <code>/sigon</code></p></li>"
+    "<li><p><code>/block كلمة</code> | <code>/unblock كلمة</code> | <code>/blocks</code></p></li>"
+    "<li><p><code>/dedup on|off</code> منع تكرار الأخبار</p></li>"
+    "<li><p><code>/test</code> نشر رسالة تجريبية</p></li>"
+    "</ul>"
 )
 
 
 async def admin_handler(ev):
-    r = lambda t: ev.reply(t, parse_mode="html", link_preview=False)
+    async def r(t):
+        # تحويل ردود الإدارة إلى Rich إن أمكن
+        try:
+            if BOT_TOKEN:
+                res = await send_rich(ev.chat_id, to_rich_html(t))
+                if res.get("ok"):
+                    return
+        except Exception:
+            pass
+        await ev.reply(strip_emoji(t), parse_mode="html", link_preview=False)
+
     text = (ev.raw_text or "").strip()
     fw = ev.message.fwd_from
 
-    # --- إضافة عبر إعادة التوجيه ---
     if fw and fw.from_id and isinstance(fw.from_id, types.PeerChannel):
         try:
             ent = await ev.client.get_entity(fw.from_id)
             if ev.client is bot:
                 if not getattr(ent, "username", None):
-                    return await r("❌ القناة بلا يوزر. أعد التوجيه في <b>الرسائل المحفوظة</b> بحسابك.")
+                    return await r("القناة بلا يوزر. أعد التوجيه في الرسائل المحفوظة بحسابك.")
                 ent = await resolve_and_join(ent.username)
             else:
                 ent = await resolve_and_join(f"@{ent.username}") if getattr(ent, "username", None) else ent
             return await r(await add_source(ent))
         except Exception as e:
-            return await r(f"❌ تعذّرت الإضافة: {pyhtml.escape(str(e))}")
+            return await r(f"تعذّرت الإضافة: {pyhtml.escape(str(e))}")
 
     if not text.startswith("/"):
         return
@@ -469,17 +725,17 @@ async def admin_handler(ev):
                 ent = await resolve_and_join(t)
                 res.append(await add_source(ent))
             except Exception as e:
-                res.append(f"❌ {pyhtml.escape(t)}: {pyhtml.escape(str(e))[:80]}")
+                res.append(f"{pyhtml.escape(t)}: {pyhtml.escape(str(e))[:80]}")
         return await r("\n".join(res))
 
     if cmd == "/list":
         if not DATA["sources"]:
             return await r("لا توجد مصادر بعد.")
-        lines = []
+        rows = []
         for i, (k, v) in enumerate(DATA["sources"].items(), 1):
             u = f"@{v['username']}" if v.get("username") else "(خاصة)"
-            lines.append(f"{i}. {pyhtml.escape(v['title'])} {u}")
-        return await r("📡 <b>المصادر</b>\n\n" + "\n".join(lines))
+            rows.append(f"<tr><td>{i}</td><td>{pyhtml.escape(v['title'])}</td><td>{pyhtml.escape(u)}</td></tr>")
+        return await r("<h2>المصادر</h2><table><tr><th>#</th><th>العنوان</th><th>اليوزر</th></tr>" + "".join(rows) + "</table>")
 
     if cmd == "/remove":
         keys = list(DATA["sources"])
@@ -492,82 +748,86 @@ async def admin_handler(ev):
                 if (v.get("username") or "").lower() == a or v["title"].lower() == a or k == arg:
                     target_key = k
         if not target_key:
-            return await r("❌ لم أجد المصدر")
+            return await r("لم أجد المصدر")
         v = DATA["sources"].pop(target_key)
         DATA["baseline"].pop(target_key, None)
         DATA["seen"].pop(target_key, None)
         mark_dirty()
-        return await r(f"🗑️ حُذف: {pyhtml.escape(v['title'])}")
+        return await r(f"حُذف: {pyhtml.escape(v['title'])}")
 
     if cmd == "/status":
         s = DATA["stats"]
         perm = "؟"
         try:
             p = await client.get_permissions(TARGET_ENT)
-            perm = "✅ يملك صلاحية النشر" if (p.is_creator or (p.is_admin and p.post_messages)) else "❌ لا يملك صلاحية النشر"
+            perm = "يملك صلاحية النشر" if (p.is_creator or (p.is_admin and p.post_messages)) else "لا يملك صلاحية النشر"
         except Exception as e:
-            perm = f"❌ {pyhtml.escape(str(e))[:60]}"
-        return await r(
-            "📊 <b>الحالة</b>\n\n"
-            f"🟢 التشغيل: {'مفعّل' if DATA['enabled'] else 'متوقف'}\n"
-            f"📡 المصادر: {len(DATA['sources'])}\n"
-            f"📢 القناة: @{TARGET} — {perm}\n"
-            f"✅ منشور: {s['posted']} | ⏭️ متخطى: {s['skipped']} | ⚠️ أخطاء: {s['errors']}\n"
-            f"✍️ التوقيع: {'مفعّل' if DATA['append_signature'] else 'معطّل'}\n"
-            f"♻️ منع التكرار: {'نعم' if DATA['dedup'] else 'لا'}\n"
-            f"💾 Gist: {'نعم' if (GIST_ID and GITHUB_TOKEN) else 'لا'}"
-        )
+            perm = pyhtml.escape(str(e))[:60]
+        rows = [
+            ("التشغيل", "مفعّل" if DATA["enabled"] else "متوقف"),
+            ("المصادر", str(len(DATA["sources"]))),
+            ("القناة", f"@{TARGET} — {perm}"),
+            ("منشور", str(s["posted"])),
+            ("متخطى", str(s["skipped"])),
+            ("أخطاء", str(s["errors"])),
+            ("التوقيع", "مفعّل" if DATA["append_signature"] else "معطّل"),
+            ("منع التكرار", "نعم" if DATA["dedup"] else "لا"),
+            ("Gist", "نعم" if (GIST_ID and GITHUB_TOKEN) else "لا"),
+            ("Rich API", "مفعّل" if BOT_TOKEN else "معطّل"),
+        ]
+        body = "".join(f"<tr><td>{k}</td><td>{pyhtml.escape(v)}</td></tr>" for k, v in rows)
+        return await r("<h2>الحالة</h2><table>" + body + "</table>")
 
     if cmd == "/pause":
         DATA["enabled"] = False
         mark_dirty()
-        return await r("⏸️ تم الإيقاف")
+        return await r("تم الإيقاف")
     if cmd == "/resume":
         DATA["enabled"] = True
         mark_dirty()
-        return await r("▶️ تم التشغيل")
+        return await r("تم التشغيل")
     if cmd == "/sig":
         if not arg:
-            return await r("اكتب: <code>/sig 📢 @Journalist_Gazan</code>")
-        DATA["signature"] = arg
+            return await r("اكتب: <code>/sig @Journalist_Gazan</code>")
+        DATA["signature"] = strip_emoji(arg)
         mark_dirty()
-        return await r("✅ تم تغيير التوقيع")
+        return await r("تم تغيير التوقيع")
     if cmd == "/sigoff":
         DATA["append_signature"] = False
         mark_dirty()
-        return await r("✅ التوقيع معطّل")
+        return await r("التوقيع معطّل")
     if cmd == "/sigon":
         DATA["append_signature"] = True
         mark_dirty()
-        return await r("✅ التوقيع مفعّل")
+        return await r("التوقيع مفعّل")
     if cmd == "/block":
         w = arg.lower()
         if w and w not in DATA["blacklist"]:
             DATA["blacklist"].append(w)
             mark_dirty()
-        return await r(f"⛔ أُضيفت: {pyhtml.escape(w)}")
+        return await r(f"أُضيفت: {pyhtml.escape(w)}")
     if cmd == "/unblock":
         w = arg.lower()
         if w in DATA["blacklist"]:
             DATA["blacklist"].remove(w)
             mark_dirty()
-        return await r("✅ تم")
+        return await r("تم")
     if cmd == "/blocks":
-        return await r("⛔ " + (", ".join(DATA["blacklist"]) or "لا توجد كلمات"))
+        return await r(", ".join(DATA["blacklist"]) or "لا توجد كلمات")
     if cmd == "/dedup":
         DATA["dedup"] = arg.lower() != "off"
         mark_dirty()
-        return await r(f"♻️ منع التكرار: {'نعم' if DATA['dedup'] else 'لا'}")
+        return await r(f"منع التكرار: {'نعم' if DATA['dedup'] else 'لا'}")
     if cmd == "/test":
         try:
-            await send_text("✅ رسالة تجريبية من البوت\n\n" + DATA["signature"])
-            return await r("✅ نُشرت الرسالة التجريبية")
+            await send_text("<p>رسالة تجريبية من البوت</p>\n\n" + strip_emoji(DATA["signature"]))
+            return await r("نُشرت الرسالة التجريبية")
         except Exception as e:
-            return await r(f"❌ فشل: {pyhtml.escape(str(e))}")
+            return await r(f"فشل: {pyhtml.escape(str(e))}")
 
 
 # ============================================================
-# خادم Ping (للاستضافات المجانية)
+# خادم Ping
 # ============================================================
 async def start_ping_server():
     async def alive(_):
@@ -593,13 +853,13 @@ def make_client(session):
 
 async def login_mode():
     if not (API_ID and API_HASH):
-        print("ضع API_ID و API_HASH في متغيرات البيئة أولاً (من my.telegram.org)")
+        print("ضع API_ID و API_HASH في متغيرات البيئة أولاً")
         return
     c = TelegramClient(StringSession(), API_ID, API_HASH)
     await c.start()
-    print("\n===== SESSION_STRING (احفظه سرّياً ولا تشاركه مع أحد) =====\n")
+    print("\n===== SESSION_STRING (احفظه سرّياً) =====\n")
     print(c.session.save())
-    print("\n===========================================================")
+    print("\n==========================================\n")
     await c.disconnect()
 
 
@@ -608,14 +868,14 @@ async def main():
     LOCK = asyncio.Lock()
 
     if not (API_ID and API_HASH and SESSION_STRING):
-        log.error("❌ API_ID / API_HASH / SESSION_STRING ناقصة. شغّل: python bot.py login")
+        log.error("API_ID / API_HASH / SESSION_STRING ناقصة. شغّل: python bot.py login")
         return
 
     DATA = load_local()
     remote = await gist_load()
     if remote:
         DATA.update(remote)
-        log.info("✅ تم تحميل البيانات من Gist")
+        log.info("تم تحميل البيانات من Gist")
 
     await start_ping_server()
 
@@ -623,14 +883,14 @@ async def main():
     await client.start()
     me = await client.get_me()
     PREMIUM = bool(getattr(me, "premium", False))
-    log.info(f"✅ الحساب: {me.first_name} (premium={PREMIUM})")
+    log.info(f"الحساب: {me.first_name} (premium={PREMIUM})")
 
     await client.get_dialogs()
 
     try:
         TARGET_ENT = await client.get_entity(TARGET)
     except Exception as e:
-        log.error(f"❌ لا يمكن الوصول إلى @{TARGET}: {e}")
+        log.error(f"لا يمكن الوصول إلى @{TARGET}: {e}")
         return
 
     client.add_event_handler(on_new, events.NewMessage())
@@ -645,14 +905,14 @@ async def main():
                 admin_handler,
                 events.NewMessage(from_users=ADMIN_ID, func=lambda e: e.is_private),
             )
-            log.info("✅ بوت التحكم يعمل")
+            log.info("بوت التحكم يعمل (Rich API متاح)")
         except Exception as e:
             log.error(f"بوت التحكم فشل: {e}")
 
     asyncio.create_task(saver_loop())
     asyncio.create_task(poller())
 
-    log.info(f"🚀 يعمل — المصادر: {len(DATA['sources'])} → @{TARGET}")
+    log.info(f"يعمل — المصادر: {len(DATA['sources'])} → @{TARGET}")
     await client.run_until_disconnected()
 
 
