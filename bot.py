@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-بوت نشر الأخبار لحظة بلحظة - الإصدار 7.5
-Rich Messages + Premium Emojis + حذف الإيموجي العادي
-+ ReplyKeyboardMarkup + Inline URL Button قابل للتخصيص من الأدمن
-+ استبدال كل الهاشتاجات بـ #الصحفي_الغزاوي
+بوت نشر الأخبار لحظة بلحظة - الإصدار 8.0
+Rich Messages + Premium Emojis + لوحة تحكم كاملة بالأزرار (بلا أوامر)
++ زر شفاف يظهر اسم القناة والهاشتاج (وليس في نص الرسالة)
 """
 
 import os
@@ -25,7 +24,7 @@ from telethon.sessions import StringSession
 from telethon.extensions import html as tl_html
 
 # ============================================================
-# الإعدادات (متغيرات البيئة)
+# الإعدادات
 # ============================================================
 API_ID = int(os.getenv("API_ID", "0") or 0)
 API_HASH = os.getenv("API_HASH", "").strip()
@@ -43,7 +42,6 @@ MAX_AGE_MIN = 30
 DATA_FILE = Path("data.json")
 HASHTAG = "#الصحفي_الغزاوي"
 
-# ألوان الزر المسموحة
 VALID_STYLES = {"primary", "success", "danger", "link"}
 
 logging.basicConfig(
@@ -90,6 +88,16 @@ PREMIUM_EMOJI = {
     "eyes":       ("5210956306952758910", "👀"),
     "arrow_r":    ("5416117059207572332", "➡"),
     "sun":        ("5402477260982731644", "☀"),
+    "pencil":     ("5395444784611480792", "✏"),
+    "back":       ("5416117059207572332", "↩"),
+    "bars":       ("5231200819986047254", "📊"),
+    "ban":        ("5240241223632954241", "🚫"),
+    "key":        ("5296369303661067030", "🔑"),
+    "font":       ("5460795800101594035", "✍"),
+    "palette":    ("5461151367559141950", "🎨"),
+    "sound":      ("5388632425314140043", "🔈"),
+    "refresh":    ("5375338737028841420", "🔄"),
+    "sparkles":   ("5325547803936572038", "✨"),
 }
 
 
@@ -102,7 +110,7 @@ def ce(key: str) -> str:
 
 
 # ============================================================
-# Rich Messages helpers (Bot API 10.3+)
+# Rich API
 # ============================================================
 RICH_API = "https://api.telegram.org/bot{token}/{method}"
 _BOT_SESSION: aiohttp.ClientSession | None = None
@@ -155,97 +163,126 @@ async def edit_rich(chat_id, message_id, html_text, reply_markup=None, media=Non
 
 
 # ============================================================
-# أزرار InlineKeyboardMarkup (تعمل مع الألوان الآن)
+# أزرار Inline
 # ============================================================
-def make_inline_btn(text: str, style: str = "primary",
-                    icon_key: str | None = None, **extra) -> dict:
-    """زر InlineKeyboard مع style و icon_custom_emoji_id."""
+def ibtn(text: str, style: str = "primary", icon_key: str | None = None, **extra) -> dict:
     b = {"text": text, "style": style if style in VALID_STYLES else "primary"}
     if icon_key and icon_key in PREMIUM_EMOJI:
         b["icon_custom_emoji_id"] = PREMIUM_EMOJI[icon_key][0]
-    b.update(extra)  # url / callback_data / web_app ...
+    b.update(extra)
     return b
 
 
 def build_channel_button_inline() -> dict | None:
-    """يبني InlineKeyboardMarkup يحوي زر URL قناة الأدمن (إن مفعّل)."""
+    """يبني زر URL القناة (شفاف) — يحمل اسم القناة والهاشتاج معاً."""
     cfg = DATA.get("channel_button", {})
     if not cfg.get("enabled", True):
         return None
-    text = strip_emoji(cfg.get("text") or f"@{TARGET}")
-    style = cfg.get("style", "primary")
+    text = strip_emoji(cfg.get("text") or f"{HASHTAG} | @{TARGET}")
+    if not text:
+        text = f"{HASHTAG} | @{TARGET}"
+    style = cfg.get("style", "link")
     if style not in VALID_STYLES:
-        style = "primary"
+        style = "link"
     url = cfg.get("url") or f"https://t.me/{TARGET}"
-    btn = make_inline_btn(text, style=style, icon_key="megaphone", url=url)
-    return {"inline_keyboard": [[btn]]}
+    return {"inline_keyboard": [[
+        ibtn(text, style=style, icon_key="megaphone", url=url)
+    ]]}
 
 
 # ============================================================
-# لوحة تحكم الأدمن (Inline)
+# لوحة تحكم الأدمن — أزرار فقط بلا أوامر
 # ============================================================
 def build_admin_panel() -> dict:
     cfg = DATA.get("channel_button", {})
     enabled = cfg.get("enabled", True)
-    current_style = cfg.get("style", "primary")
-    current_text = cfg.get("text") or f"@{TARGET}"
-    current_url = cfg.get("url") or f"https://t.me/{TARGET}"
+    cur_style = cfg.get("style", "link")
 
-    style_btns = [
-        make_inline_btn(
-            ("● " if current_style == s else "") + label,
-            style=s,
-            icon_key=icon,
-            callback_data=f"chbtn:style:{s}",
-        )
-        for s, label, icon in [
-            ("primary", "أزرق", "info"),
-            ("success", "أخضر", "check"),
-            ("danger",  "أحمر", "x"),
-            ("link",    "شفاف", "link"),
-        ]
-    ]
-    row1 = style_btns
+    # 4 ألوان في صف واحد، الأزرق هو المحدد حالياً
+    color_row = []
+    for s, label, icon in [
+        ("primary", "أزرق", "info"),
+        ("success", "أخضر", "check"),
+        ("danger",  "أحمر", "x"),
+        ("link",    "شفاف", "link"),
+    ]:
+        mark = "✓ " if cur_style == s else ""
+        color_row.append(ibtn(mark + label, style=s, icon_key=icon,
+                              callback_data=f"chbtn:style:{s}"))
+
     row2 = [
-        make_inline_btn("تعديل النص", "primary", "pencil_alt", callback_data="chbtn:edit_text"),
-        make_inline_btn("تعديل الرابط", "primary", "link", callback_data="chbtn:edit_url"),
+        ibtn("اسم الزر", "primary", "font", callback_data="chbtn:edit_text"),
+        ibtn("رابط الزر", "primary", "link", callback_data="chbtn:edit_url"),
     ]
     row3 = [
-        make_inline_btn(
-            "إيقاف الزر" if enabled else "تفعيل الزر",
-            "danger" if enabled else "success",
-            "pause" if enabled else "play",
-            callback_data="chbtn:toggle",
-        ),
-        make_inline_btn("معاينة", "primary", "eyes", callback_data="chbtn:preview"),
+        ibtn("إيقاف الزر" if enabled else "تفعيل الزر",
+             "danger" if enabled else "success",
+             "pause" if enabled else "play",
+             callback_data="chbtn:toggle"),
+        ibtn("معاينة", "primary", "eyes", callback_data="chbtn:preview"),
     ]
-    return {"inline_keyboard": [row1, row2, row3]}
+    row4 = [
+        ibtn("رجوع", "primary", "back", callback_data="chbtn:main"),
+    ]
+    return {"inline_keyboard": [color_row, row2, row3, row4]}
 
 
-async def send_admin_panel(chat_id: int, message_id: int | None = None):
+def build_main_panel() -> dict:
+    rows = [
+        [ibtn("الحالة", "primary", "chart", callback_data="main:status"),
+         ibtn("المصادر", "primary", "globe", callback_data="main:sources")],
+        [ibtn("إيقاف" if DATA.get("enabled") else "تشغيل",
+              "danger" if DATA.get("enabled") else "success",
+              "pause" if DATA.get("enabled") else "play",
+              callback_data="main:toggle")],
+        [ibtn("زر القناة", "primary", "megaphone", callback_data="main:chbutton")],
+        [ibtn("الكلمات الممنوعة", "primary", "ban", callback_data="main:blocks"),
+         ibtn("إعدادات", "primary", "gear", callback_data="main:settings")],
+    ]
+    return {"inline_keyboard": rows}
+
+
+async def send_main_panel(chat_id: int, message_id: int | None = None):
+    enabled = DATA.get("enabled")
+    s = DATA.get("stats", {})
     cfg = DATA.get("channel_button", {})
-    enabled = cfg.get("enabled", True)
-    style = cfg.get("style", "primary")
-    text = pyhtml.escape(cfg.get("text") or f"@{TARGET}")
-    url = pyhtml.escape(cfg.get("url") or f"https://t.me/{TARGET}")
     html_panel = (
-        "<h2>إعدادات زر القناة</h2>"
+        f"<h2>{ce('crown')} لوحة التحكم</h2>"
         "<table>"
         f"<tr><td>الحالة</td><td>{'مفعّل' if enabled else 'متوقف'}</td></tr>"
+        f"<tr><td>المصادر</td><td>{len(DATA.get('sources', {}))}</td></tr>"
+        f"<tr><td>منشور</td><td>{s.get('posted', 0)}</td></tr>"
+        f"<tr><td>أخطاء</td><td>{s.get('errors', 0)}</td></tr>"
+        f"<tr><td>زر القناة</td><td>{'مفعّل' if cfg.get('enabled') else 'متوقف'} / {cfg.get('style')}</td></tr>"
+        "</table>"
+        "<p>اضغط أحد الأزرار أدناه للتحكم الكامل.</p>"
+    )
+    if message_id:
+        return await edit_rich(chat_id, message_id, html_panel, reply_markup=build_main_panel())
+    return await send_rich(chat_id, html_panel, reply_markup=build_main_panel())
+
+
+async def send_chbutton_panel(chat_id: int, message_id: int | None = None):
+    cfg = DATA.get("channel_button", {})
+    text = pyhtml.escape(cfg.get("text") or f"{HASHTAG} | @{TARGET}")
+    url = pyhtml.escape(cfg.get("url") or f"https://t.me/{TARGET}")
+    html_panel = (
+        f"<h2>{ce('megaphone')} إعدادات زر القناة</h2>"
+        "<table>"
+        f"<tr><td>الحالة</td><td>{'مفعّل' if cfg.get('enabled') else 'متوقف'}</td></tr>"
         f"<tr><td>النص</td><td>{text}</td></tr>"
-        f"<tr><td>اللون</td><td>{style}</td></tr>"
+        f"<tr><td>اللون</td><td>{cfg.get('style')}</td></tr>"
         f"<tr><td>الرابط</td><td>{url}</td></tr>"
         "</table>"
-        "<p>اختر اللون، أو عدّل النص/الرابط عبر الأزرار أدناه.</p>"
+        "<p>اختر لوناً أو عدّل النص/الرابط عبر الأزرار.</p>"
     )
-    markup = build_admin_panel()
     if message_id:
-        return await edit_rich(chat_id, message_id, html_panel, reply_markup=markup)
-    return await send_rich(chat_id, html_panel, reply_markup=markup)
+        return await edit_rich(chat_id, message_id, html_panel, reply_markup=build_admin_panel())
+    return await send_rich(chat_id, html_panel, reply_markup=build_admin_panel())
 
 
 # ============================================================
-# حذف كل الإيموجي العادي
+# حذف الإيموجي العادي
 # ============================================================
 EMOJI_RE = re.compile(
     "["
@@ -276,23 +313,20 @@ def strip_emoji(text: str) -> str:
 
 
 # ============================================================
-# استبدال الهاشتاجات
+# إزالة الهاشتاج واليوزر من نص الرسالة (يظهران في الزر فقط)
 # ============================================================
-HASHTAG_RE = re.compile(r"(?<![\w/])#([\w\u0600-\u06FF_]+)", re.UNICODE)
+MENTION_RE_STRIP = re.compile(r"(?<![\w/@.])@[A-Za-z][A-Za-z0-9_]{3,31}")
+HASHTAG_STRIP = re.compile(r"(?<![\w/])#[\w\u0600-\u06FF_]+", re.UNICODE)
 
 
-def replace_hashtags(text: str) -> str:
+def remove_hashtags_and_mentions(text: str) -> str:
     if not text:
         return text
-    replaced = HASHTAG_RE.sub(HASHTAG, text)
-    replaced = re.sub(
-        rf"(?:{re.escape(HASHTAG)}\s*){{2,}}",
-        HASHTAG + " ",
-        replaced,
-    )
-    if HASHTAG not in replaced:
-        replaced = replaced.rstrip() + "\n\n" + HASHTAG
-    return replaced.strip()
+    out = MENTION_RE_STRIP.sub("", text)
+    out = HASHTAG_STRIP.sub("", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
 
 
 # ============================================================
@@ -302,15 +336,13 @@ DEFAULT = {
     "sources": {},
     "baseline": {},
     "seen": {},
-    "signature": f"@{TARGET}",
-    "append_signature": True,
     "blacklist": [],
     "enabled": True,
     "dedup": True,
     "channel_button": {
         "enabled": True,
-        "text": f"@{TARGET}",
-        "style": "primary",
+        "text": f"{HASHTAG} | @{TARGET}",
+        "style": "link",
         "url": f"https://t.me/{TARGET}",
     },
     "stats": {"posted": 0, "skipped": 0, "errors": 0,
@@ -324,7 +356,7 @@ bot: TelegramClient = None
 TARGET_ENT = None
 PREMIUM = False
 RECENT_HASHES: dict = {}
-PENDING_EDIT: dict = {}  # admin_id -> "text" | "url"
+PENDING_EDIT: dict = {}
 
 
 def mark_dirty():
@@ -339,10 +371,11 @@ def load_local():
             d.update(json.loads(DATA_FILE.read_text(encoding="utf-8")))
         except Exception as e:
             log.error(f"قراءة data.json فشلت: {e}")
-    # تأكد من وجود channel_button كامل
     d.setdefault("channel_button", dict(DEFAULT["channel_button"]))
     for k, v in DEFAULT["channel_button"].items():
         d["channel_button"].setdefault(k, v)
+    d.pop("signature", None)
+    d.pop("append_signature", None)
     return d
 
 
@@ -398,12 +431,11 @@ async def saver_loop():
 
 
 # ============================================================
-# تنظيف النص
+# تنظيف HTML — التوسيع لحل مشكلة <strong>
 # ============================================================
 TG_HREF = re.compile(r"(?:t\.me|telegram\.me|telegram\.dog|^tg://)", re.I)
 ANCHOR = re.compile(r'<a\s+href="([^"]*)"[^>]*>(.*?)</a>', re.S | re.I)
 URL = re.compile(r'(?:https?://|tg://|www\.|(?:t|telegram)\.me/)[^\s<>"]+', re.I)
-MENTION = re.compile(r"(?<![\w/@.])@[A-Za-z][A-Za-z0-9_]{3,31}")
 PROMO = re.compile(
     r"(اشترك|إشترك|اشتراك|تابعنا|تابعونا|انضم|انضموا|للانضمام|قناتنا|رابط|للمزيد|"
     r"المصدر|مصدر|للتواصل|للاعلان|للإعلان|join|subscribe|follow|source|via)",
@@ -411,15 +443,45 @@ PROMO = re.compile(
 )
 MARK = "\x00"
 
+# كل الوسوم المسموحة في Rich HTML + مرادفاتها
+KNOWN_TAGS = re.compile(
+    r"</?(b|strong|i|em|u|ins|s|strike|del|code|pre|a|mark|sub|sup|blockquote|"
+    r"h[1-6]|p|ul|ol|li|details|summary|table|tr|td|th|caption|figure|figcaption|"
+    r"img|video|audio|hr|aside|footer|cite|tg-spoiler|tg-emoji|tg-time|tg-math|"
+    r"tg-collage|tg-slideshow|tg-map|tg-thinking)\b",
+    re.I,
+)
+
+# توحيد المرادفات إلى وسوم Rich المعتمدة
+TAG_ALIAS = [
+    (re.compile(r"<strong\b([^>]*)>", re.I), r"<b\1>"),
+    (re.compile(r"</strong>", re.I), "</b>"),
+    (re.compile(r"<em\b([^>]*)>", re.I), r"<i\1>"),
+    (re.compile(r"</em>", re.I), "</i>"),
+    (re.compile(r"<ins\b([^>]*)>", re.I), r"<u\1>"),
+    (re.compile(r"</ins>", re.I), "</u>"),
+    (re.compile(r"<strike\b([^>]*)>", re.I), r"<s\1>"),
+    (re.compile(r"</strike>", re.I), "</s>"),
+    (re.compile(r"<del\b([^>]*)>", re.I), r"<s\1>"),
+    (re.compile(r"</del>", re.I), "</s>"),
+]
+
+
+def normalize_tags(h: str) -> str:
+    for pat, repl in TAG_ALIAS:
+        h = pat.sub(repl, h)
+    return h
+
 
 def clean_html(h: str) -> str:
+    h = normalize_tags(h)
+
     def anchor_sub(m):
         href, inner = m.group(1), m.group(2)
         return MARK if TG_HREF.search(href) else inner
 
     h = ANCHOR.sub(anchor_sub, h)
     h = URL.sub(MARK, h)
-    h = MENTION.sub(MARK, h)
 
     out = []
     for line in h.split("\n"):
@@ -445,22 +507,19 @@ def norm_hash(plain: str):
 
 
 # ============================================================
-# تحويل نص خام إلى HTML غني
+# تحويل نص → Rich HTML (محسّن)
 # ============================================================
-KNOWN_TAGS = re.compile(
-    r"</?(b|i|u|s|code|pre|a|mark|blockquote|h[1-6]|p|ul|ol|li|details|summary|"
-    r"table|tr|td|th|figure|figcaption|tg-emoji|tg-spoiler)\b",
-    re.I,
-)
-
-
-def to_rich_html(raw_html_or_text: str) -> str:
-    if not raw_html_or_text:
+def to_rich_html(raw: str) -> str:
+    if not raw:
         return ""
-    body = raw_html_or_text
+    body = raw
+    # إن لم يحتوِ أي وسم معروف نهرّب النص
     if not KNOWN_TAGS.search(body):
         body = pyhtml.escape(body)
+    else:
+        body = normalize_tags(body)
 
+    # نحفظ وسوم tg-emoji مؤقتاً قبل حذف الإيموجي العادي
     saved = []
     def _save(m):
         saved.append(m.group(0))
@@ -471,19 +530,22 @@ def to_rich_html(raw_html_or_text: str) -> str:
         return saved[int(m.group(1))]
     body = re.sub(r"\x01(\d+)\x01", _restore, body)
 
-    lines = [ln.strip() for ln in body.split("\n")]
+    # تقسيم إلى بلوكات
+    lines = [ln.rstrip() for ln in body.split("\n")]
     blocks: list[str] = []
     i, n = 0, len(lines)
     while i < n:
-        ln = lines[i]
+        ln = lines[i].strip()
         if not ln:
             i += 1
             continue
         bare = re.sub(r"<[^>]+>", "", ln)
-        if len(bare) <= 80 and not re.search(r"[.!؟?]$", bare) and i + 1 < n and lines[i + 1].strip():
+        # عنوان قصير
+        if len(bare) <= 90 and not re.search(r"[.!؟?]$", bare) and i + 1 < n and lines[i + 1].strip():
             blocks.append(f"<h2>{ln}</h2>")
             i += 1
             continue
+        # قائمة نقطية
         if re.match(r"^[\-\•\*]\s+", ln):
             items = []
             while i < n and re.match(r"^[\-\•\*]\s+", lines[i].strip()):
@@ -491,6 +553,7 @@ def to_rich_html(raw_html_or_text: str) -> str:
                 i += 1
             blocks.append("<ul>" + "".join(items) + "</ul>")
             continue
+        # قائمة مرقّمة
         if re.match(r"^\d+[\.\)]\s+", ln):
             items = []
             while i < n and re.match(r"^\d+[\.\)]\s+", lines[i].strip()):
@@ -498,13 +561,13 @@ def to_rich_html(raw_html_or_text: str) -> str:
                 i += 1
             blocks.append("<ol>" + "".join(items) + "</ol>")
             continue
+        # فقرة
         para = [ln]
         i += 1
         while i < n and lines[i].strip() and not re.match(r"^[\-\•\*]\s+|^\d+[\.\)]\s+", lines[i]):
             para.append(lines[i].strip())
             i += 1
         blocks.append("<p>" + " ".join(para) + "</p>")
-
     return "".join(blocks) if blocks else f"<p>{body}</p>"
 
 
@@ -630,9 +693,10 @@ async def publish(chat_id, msgs):
     html_text = ""
     if text_msg:
         h = tl_html.unparse(text_msg.raw_text, text_msg.entities or [])
+        h = normalize_tags(h)              # <strong> -> <b> وغيرها
         html_text = clean_html(h)
         html_text = strip_emoji(html_text)
-        html_text = replace_hashtags(html_text)
+        html_text = remove_hashtags_and_mentions(html_text)  # حذف الهاشتاج واليوزر
 
     media_msgs = [
         m for m in msgs
@@ -657,13 +721,7 @@ async def publish(chat_id, msgs):
                 return
             RECENT_HASHES[hh] = now
 
-    # التوقيع اختياري، الزر الشفاف يأخذ مكانه
-    sig_raw = DATA["signature"] if DATA["append_signature"] else ""
-    sig = strip_emoji(sig_raw) if sig_raw else ""
-    final = (html_text + ("\n\n" + sig if sig else "")).strip() if html_text else sig
-    final = strip_emoji(final)
-    final = replace_hashtags(final)
-
+    final = html_text.strip()
     channel_kb = build_channel_button_inline()
 
     limit = 4096 if PREMIUM else 1024
@@ -745,7 +803,7 @@ async def poller():
                 ]
                 groups = {}
                 for m in fresh:
-                    groups.setdefault(m.grouped_id or f"s{m.id}", [m])
+                    groups.setdefault(m.grouped_id or f"s{m.id}", []).append(m)
                 for g in sorted(groups.values(), key=lambda g: g[0].id):
                     await handle_group(int(key), g)
                 await asyncio.sleep(0.3)
@@ -796,109 +854,83 @@ async def add_source(ent) -> str:
     return f"أُضيفت: <b>{pyhtml.escape(title)}</b>"
 
 
-HELP = (
-    "<h2>الأوامر</h2>"
-    "<p>أرسل يوزر/رابط قناة بعد <code>/add</code> (يمكن عدة قنوات). "
-    "أو أعد توجيه أي رسالة من القناة إلى هنا.</p>"
-    "<ul>"
-    "<li><p><code>/remove 2</code> أو <code>/remove @user</code></p></li>"
-    "<li><p><code>/list</code> قائمة المصادر</p></li>"
-    "<li><p><code>/status</code> الحالة والإحصائيات</p></li>"
-    "<li><p><code>/pause</code> / <code>/resume</code> إيقاف/تشغيل</p></li>"
-    "<li><p><code>/sig نص</code> تغيير التوقيع | <code>/sigoff</code> | <code>/sigon</code></p></li>"
-    "<li><p><code>/block كلمة</code> | <code>/unblock كلمة</code> | <code>/blocks</code></p></li>"
-    "<li><p><code>/dedup on|off</code> منع تكرار الأخبار</p></li>"
-    "<li><p><code>/button</code> لوحة إعدادات زر القناة (لون/اسم/رابط)</p></li>"
-    "<li><p><code>/test</code> نشر رسالة تجريبية</p></li>"
-    "</ul>"
-)
+# ============================================================
+# زر الدخول إلى لوحة التحكم (يظهر في ReplyKeyboard)
+# ============================================================
+def build_reply_menu() -> dict:
+    return {
+        "keyboard": [[
+            {"text": "لوحة التحكم"},
+        ]],
+        "resize_keyboard": True,
+        "is_persistent": True,
+        "input_field_placeholder": "اضغط لوحة التحكم",
+    }
 
 
 # ============================================================
-# ترجمة أزرار ReplyKeyboard إلى أوامر
-# ============================================================
-BUTTON_TO_COMMAND = {
-    "المصادر":           "/list",
-    "الحالة":            "/status",
-    "إيقاف":             "/pause",
-    "تشغيل":             "/resume",
-    "توقيع":             "/sig",
-    "الكلمات الممنوعة":  "/blocks",
-    "مساعدة":            "/start",
-    "زر القناة":         "/button",
-}
-
-
-# ============================================================
-# معالج الأوامر
+# معالج الأوامر/الأزرار النصية
 # ============================================================
 async def admin_handler(ev):
-    async def r(t, markup=None):
-        try:
-            if BOT_TOKEN:
-                res = await send_rich(ev.chat_id, to_rich_html(t), reply_markup=markup)
-                if res.get("ok"):
-                    return
-        except Exception:
-            pass
-        await ev.reply(strip_emoji(t), parse_mode="html",
-                       link_preview=False, buttons=markup)
-
     text = (ev.raw_text or "").strip()
 
-    # معالجة رد الأدمن على طلب تعديل النص/الرابط
+    # تعديل نص الزر أو رابطه
     if ev.sender_id in PENDING_EDIT and not text.startswith("/"):
         field = PENDING_EDIT.pop(ev.sender_id)
         cfg = DATA.setdefault("channel_button", {})
         clean = strip_emoji(text).strip()
         if not clean:
-            return await r("لم يتم التعديل (فارغ)")
+            await ev.reply("لم يتم التعديل (فارغ)")
+            return
         if field == "text":
             cfg["text"] = clean[:64]
-            await r(f"تم تحديث النص إلى: <b>{pyhtml.escape(cfg['text'])}</b>")
+            mark_dirty()
+            await ev.reply(f"تم تحديث اسم الزر إلى: {pyhtml.escape(cfg['text'])}")
+            return await send_chbutton_panel(ev.chat_id)
         else:
-            if not (clean.startswith("http://") or clean.startswith("https://") or clean.startswith("tg://")):
-                if re.fullmatch(r"@?[A-Za-z0-9_]{4,}", clean):
-                    clean = "https://t.me/" + clean.lstrip("@")
-                else:
-                    return await r("الرابط غير صالح. مثال: https://t.me/YourChannel")
-            cfg["url"] = clean
-            await r(f"تم تحديث الرابط إلى: <code>{pyhtml.escape(clean)}</code>")
-        mark_dirty()
-        return await send_admin_panel(ev.chat_id)
+            url = clean
+            if re.fullmatch(r"@?[A-Za-z0-9_]{4,}", url):
+                url = "https://t.me/" + url.lstrip("@")
+            cfg["url"] = url
+            mark_dirty()
+            await ev.reply(f"تم تحديث رابط الزر إلى: {pyhtml.escape(url)}")
+            return await send_chbutton_panel(ev.chat_id)
 
+    # إعادة توجيه لإضافة مصدر
     fw = ev.message.fwd_from
-
-    # أزرار ReplyKeyboard
-    if text in BUTTON_TO_COMMAND:
-        text = BUTTON_TO_COMMAND[text] + " "
-
     if fw and fw.from_id and isinstance(fw.from_id, types.PeerChannel):
         try:
             ent = await ev.client.get_entity(fw.from_id)
             if ev.client is bot:
                 if not getattr(ent, "username", None):
-                    return await r("القناة بلا يوزر. أعد التوجيه في الرسائل المحفوظة بحسابك.")
+                    await ev.reply("القناة بلا يوزر")
+                    return
                 ent = await resolve_and_join(ent.username)
             else:
                 ent = await resolve_and_join(f"@{ent.username}") if getattr(ent, "username", None) else ent
-            return await r(await add_source(ent))
+            msg = await add_source(ent)
+            await ev.reply(msg, parse_mode="html")
+            return
         except Exception as e:
-            return await r(f"تعذّرت الإضافة: {pyhtml.escape(str(e))}")
+            await ev.reply(f"تعذّرت الإضافة: {pyhtml.escape(str(e))}")
+            return
 
+    # فتح اللوحة
+    if text in ("لوحة التحكم", "/start", "/panel", "/button", "/btn"):
+        return await send_main_panel(ev.chat_id)
+
+    # الأوامر النصية الأخرى تبقى متاحة لكنها ليست الطريقة الأساسية
     if not text.startswith("/"):
         return
     cmd, _, arg = text.partition(" ")
     cmd = cmd.lower().split("@")[0]
     arg = arg.strip()
 
-    if cmd in ("/start", "/help"):
-        return await r(HELP)
-
     if cmd == "/add":
         tokens = [t for t in re.split(r"[\s,]+", arg) if t]
         if not tokens:
-            return await r("أرسل: <code>/add @channel</code> أو أعد توجيه رسالة")
+            await ev.reply("أرسل: /add @channel")
+            return
         res = []
         for t in tokens:
             try:
@@ -906,16 +938,8 @@ async def admin_handler(ev):
                 res.append(await add_source(ent))
             except Exception as e:
                 res.append(f"{pyhtml.escape(t)}: {pyhtml.escape(str(e))[:80]}")
-        return await r("\n".join(res))
-
-    if cmd == "/list":
-        if not DATA["sources"]:
-            return await r("لا توجد مصادر بعد.")
-        rows = []
-        for i, (k, v) in enumerate(DATA["sources"].items(), 1):
-            u = f"@{v['username']}" if v.get("username") else "(خاصة)"
-            rows.append(f"<tr><td>{i}</td><td>{pyhtml.escape(v['title'])}</td><td>{pyhtml.escape(u)}</td></tr>")
-        return await r("<h2>المصادر</h2><table><tr><th>#</th><th>العنوان</th><th>اليوزر</th></tr>" + "".join(rows) + "</table>")
+        await ev.reply("\n".join(res), parse_mode="html")
+        return
 
     if cmd == "/remove":
         keys = list(DATA["sources"])
@@ -928,169 +952,116 @@ async def admin_handler(ev):
                 if (v.get("username") or "").lower() == a or v["title"].lower() == a or k == arg:
                     target_key = k
         if not target_key:
-            return await r("لم أجد المصدر")
+            await ev.reply("لم أجد المصدر")
+            return
         v = DATA["sources"].pop(target_key)
         DATA["baseline"].pop(target_key, None)
         DATA["seen"].pop(target_key, None)
         mark_dirty()
-        return await r(f"حُذف: {pyhtml.escape(v['title'])}")
-
-    if cmd == "/status":
-        s = DATA["stats"]
-        perm = "؟"
-        try:
-            p = await client.get_permissions(TARGET_ENT)
-            perm = "يملك صلاحية النشر" if (p.is_creator or (p.is_admin and p.post_messages)) else "لا يملك صلاحية النشر"
-        except Exception as e:
-            perm = pyhtml.escape(str(e))[:60]
-        cfg = DATA.get("channel_button", {})
-        rows = [
-            ("التشغيل", "مفعّل" if DATA["enabled"] else "متوقف"),
-            ("المصادر", str(len(DATA["sources"]))),
-            ("القناة", f"@{TARGET} — {perm}"),
-            ("منشور", str(s["posted"])),
-            ("متخطى", str(s["skipped"])),
-            ("أخطاء", str(s["errors"])),
-            ("التوقيع", "مفعّل" if DATA["append_signature"] else "معطّل"),
-            ("منع التكرار", "نعم" if DATA["dedup"] else "لا"),
-            ("Gist", "نعم" if (GIST_ID and GITHUB_TOKEN) else "لا"),
-            ("Rich API", "مفعّل" if BOT_TOKEN else "معطّل"),
-            ("هاشتاج", HASHTAG),
-            ("زر القناة", f"{'مفعّل' if cfg.get('enabled') else 'متوقف'} / {cfg.get('style')}"),
-        ]
-        body = "".join(f"<tr><td>{k}</td><td>{pyhtml.escape(v)}</td></tr>" for k, v in rows)
-        return await r("<h2>الحالة</h2><table>" + body + "</table>")
-
-    if cmd == "/pause":
-        DATA["enabled"] = False
-        mark_dirty()
-        return await r("تم الإيقاف")
-    if cmd == "/resume":
-        DATA["enabled"] = True
-        mark_dirty()
-        return await r("تم التشغيل")
-    if cmd == "/sig":
-        if not arg:
-            return await r("اكتب: <code>/sig @Journalist_Gazan</code>")
-        DATA["signature"] = strip_emoji(arg)
-        mark_dirty()
-        return await r("تم تغيير التوقيع")
-    if cmd == "/sigoff":
-        DATA["append_signature"] = False
-        mark_dirty()
-        return await r("التوقيع معطّل")
-    if cmd == "/sigon":
-        DATA["append_signature"] = True
-        mark_dirty()
-        return await r("التوقيع مفعّل")
-    if cmd == "/block":
-        w = arg.lower()
-        if w and w not in DATA["blacklist"]:
-            DATA["blacklist"].append(w)
-            mark_dirty()
-        return await r(f"أُضيفت: {pyhtml.escape(w)}")
-    if cmd == "/unblock":
-        w = arg.lower()
-        if w in DATA["blacklist"]:
-            DATA["blacklist"].remove(w)
-            mark_dirty()
-        return await r("تم")
-    if cmd == "/blocks":
-        return await r(", ".join(DATA["blacklist"]) or "لا توجد كلمات")
-    if cmd == "/dedup":
-        DATA["dedup"] = arg.lower() != "off"
-        mark_dirty()
-        return await r(f"منع التكرار: {'نعم' if DATA['dedup'] else 'لا'}")
-
-    # ===== أوامر زر القناة =====
-    if cmd in ("/button", "/btn"):
-        return await send_admin_panel(ev.chat_id)
-
-    if cmd == "/btn_style":
-        s = arg.lower().strip()
-        if s not in VALID_STYLES:
-            return await r(f"القيم المسموحة: {', '.join(sorted(VALID_STYLES))}")
-        DATA.setdefault("channel_button", {})["style"] = s
-        mark_dirty()
-        return await r(f"تم تغيير لون الزر إلى: <b>{s}</b>")
-
-    if cmd == "/btn_text":
-        if not arg:
-            return await r("اكتب: <code>/btn_text اسم الزر</code>")
-        DATA.setdefault("channel_button", {})["text"] = strip_emoji(arg)[:64]
-        mark_dirty()
-        return await r("تم تحديث نص الزر")
-
-    if cmd == "/btn_url":
-        if not arg:
-            return await r("اكتب: <code>/btn_url @YourChannel</code> أو رابطاً كاملاً")
-        url = arg.strip()
-        if re.fullmatch(r"@?[A-Za-z0-9_]{4,}", url):
-            url = "https://t.me/" + url.lstrip("@")
-        DATA.setdefault("channel_button", {})["url"] = url
-        mark_dirty()
-        return await r(f"تم تحديث رابط الزر إلى: <code>{pyhtml.escape(url)}</code>")
-
-    if cmd == "/btn_on":
-        DATA.setdefault("channel_button", {})["enabled"] = True
-        mark_dirty()
-        return await r("زر القناة مفعّل")
-    if cmd == "/btn_off":
-        DATA.setdefault("channel_button", {})["enabled"] = False
-        mark_dirty()
-        return await r("زر القناة متوقف")
-
-    if cmd == "/test":
-        try:
-            await send_text("<p>رسالة تجريبية</p>\n\n" + strip_emoji(DATA["signature"]),
-                            reply_markup=build_channel_button_inline())
-            return await r("نُشرت الرسالة التجريبية")
-        except Exception as e:
-            return await r(f"فشل: {pyhtml.escape(str(e))}")
+        await ev.reply(f"حُذف: {pyhtml.escape(v['title'])}")
+        return
 
 
 # ============================================================
-# معالج ضغطات الأزرار في لوحة الأدمن (callback)
+# معالج Callbacks لوحة التحكم
 # ============================================================
 async def callback_handler(ev):
     data = ev.data.decode("utf-8", errors="ignore") if ev.data else ""
-    if not data.startswith("chbtn:"):
+    if not data:
         return await ev.answer()
 
-    action = data.split(":", 1)[1]
-    cfg = DATA.setdefault("channel_button", {})
-
-    if action.startswith("style:"):
-        s = action.split(":", 1)[1]
-        if s in VALID_STYLES:
-            cfg["style"] = s
-            mark_dirty()
-            await ev.answer(f"تم اختيار اللون: {s}")
-            return await send_admin_panel(ev.chat_id, ev.message_id)
-        return await ev.answer("لون غير صالح")
-
-    if action == "toggle":
-        cfg["enabled"] = not cfg.get("enabled", True)
+    # قائمة رئيسية
+    if data == "main:status":
+        await ev.answer("الحالة")
+        return await send_main_panel(ev.chat_id, ev.message_id)
+    if data == "main:sources":
+        await ev.answer("المصادر")
+        rows = []
+        for i, (k, v) in enumerate(DATA["sources"].items(), 1):
+            u = f"@{v['username']}" if v.get("username") else "(خاصة)"
+            rows.append(f"<tr><td>{i}</td><td>{pyhtml.escape(v['title'])}</td><td>{pyhtml.escape(u)}</td></tr>")
+        html_text = ("<h2>المصادر</h2>"
+                     "<table><tr><th>#</th><th>العنوان</th><th>اليوزر</th></tr>"
+                     + "".join(rows) + "</table>") if rows else "<p>لا توجد مصادر</p>"
+        return await edit_rich(
+            ev.chat_id, ev.message_id, html_text,
+            reply_markup={"inline_keyboard": [[
+                ibtn("رجوع", "primary", "back", callback_data="main:back")
+            ]]},
+        )
+    if data == "main:toggle":
+        DATA["enabled"] = not DATA.get("enabled", True)
         mark_dirty()
-        await ev.answer("مفعّل" if cfg["enabled"] else "متوقف")
-        return await send_admin_panel(ev.chat_id, ev.message_id)
+        await ev.answer("مفعّل" if DATA["enabled"] else "متوقف")
+        return await send_main_panel(ev.chat_id, ev.message_id)
+    if data == "main:chbutton":
+        await ev.answer("زر القناة")
+        return await send_chbutton_panel(ev.chat_id, ev.message_id)
+    if data == "main:blocks":
+        await ev.answer("الكلمات")
+        words = DATA.get("blacklist", [])
+        html_text = ("<h2>الكلمات الممنوعة</h2><p>"
+                     + (pyhtml.escape(", ".join(words)) if words else "لا توجد كلمات")
+                     + "</p>")
+        return await edit_rich(
+            ev.chat_id, ev.message_id, html_text,
+            reply_markup={"inline_keyboard": [[
+                ibtn("رجوع", "primary", "back", callback_data="main:back")
+            ]]},
+        )
+    if data == "main:settings":
+        await ev.answer("الإعدادات")
+        html_text = "<h2>الإعدادات</h2><p>قريباً</p>"
+        return await edit_rich(
+            ev.chat_id, ev.message_id, html_text,
+            reply_markup={"inline_keyboard": [[
+                ibtn("رجوع", "primary", "back", callback_data="main:back")
+            ]]},
+        )
+    if data == "main:back":
+        await ev.answer()
+        return await send_main_panel(ev.chat_id, ev.message_id)
 
-    if action == "edit_text":
-        PENDING_EDIT[ev.sender_id] = "text"
-        return await ev.answer("أرسل الآن نص الزر الجديد", alert=True)
+    # زر القناة
+    if data.startswith("chbtn:"):
+        action = data.split(":", 1)[1]
+        cfg = DATA.setdefault("channel_button", {})
 
-    if action == "edit_url":
-        PENDING_EDIT[ev.sender_id] = "url"
-        return await ev.answer("أرسل الآن الرابط الجديد", alert=True)
+        if action.startswith("style:"):
+            s = action.split(":", 1)[1]
+            if s in VALID_STYLES:
+                cfg["style"] = s
+                mark_dirty()
+                await ev.answer(f"اللون: {s}")
+                return await send_chbutton_panel(ev.chat_id, ev.message_id)
+            await ev.answer("لون غير صالح")
+            return
 
-    if action == "preview":
-        await ev.answer("جارٍ إرسال المعاينة...")
-        try:
-            await send_text("<p>هذه معاينة لزر القناة أدناه</p>",
-                            reply_markup=build_channel_button_inline())
-        except Exception as e:
-            log.warning(f"preview: {e}")
-        return
+        if action == "toggle":
+            cfg["enabled"] = not cfg.get("enabled", True)
+            mark_dirty()
+            await ev.answer("مفعّل" if cfg["enabled"] else "متوقف")
+            return await send_chbutton_panel(ev.chat_id, ev.message_id)
+
+        if action == "edit_text":
+            PENDING_EDIT[ev.sender_id] = "text"
+            await ev.answer("أرسل اسم الزر الجديد", alert=True)
+            return
+        if action == "edit_url":
+            PENDING_EDIT[ev.sender_id] = "url"
+            await ev.answer("أرسل رابط الزر الجديد", alert=True)
+            return
+        if action == "preview":
+            await ev.answer("جارٍ المعاينة...")
+            try:
+                await send_text("<p>معاينة الزر الشفاف:</p>",
+                                reply_markup=build_channel_button_inline())
+            except Exception as e:
+                log.warning(f"preview: {e}")
+            return
+        if action == "main":
+            await ev.answer()
+            return await send_main_panel(ev.chat_id, ev.message_id)
 
     await ev.answer()
 
@@ -1178,7 +1149,7 @@ async def main():
                 callback_handler,
                 events.CallbackQuery(from_users=ADMIN_ID),
             )
-            log.info("بوت التحكم يعمل (أزرار + Rich API + لوحة زر القناة)")
+            log.info("بوت التحكم يعمل")
         except Exception as e:
             log.error(f"بوت التحكم فشل: {e}")
 
