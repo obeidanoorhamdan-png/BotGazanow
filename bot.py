@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-بوت نشر الأخبار لحظة بلحظة - الإصدار 8.0
+بوت نشر الأخبار لحظة بلحظة - الإصدار 8.1
 Rich Messages + Premium Emojis + لوحة تحكم كاملة بالأزرار (بلا أوامر)
 + زر شفاف يظهر اسم القناة والهاشتاج (وليس في نص الرسالة)
++ إصلاح: events.CallbackQuery(chats=...) بدل from_users
 """
 
 import os
@@ -174,7 +175,6 @@ def ibtn(text: str, style: str = "primary", icon_key: str | None = None, **extra
 
 
 def build_channel_button_inline() -> dict | None:
-    """يبني زر URL القناة (شفاف) — يحمل اسم القناة والهاشتاج معاً."""
     cfg = DATA.get("channel_button", {})
     if not cfg.get("enabled", True):
         return None
@@ -198,7 +198,6 @@ def build_admin_panel() -> dict:
     enabled = cfg.get("enabled", True)
     cur_style = cfg.get("style", "link")
 
-    # 4 ألوان في صف واحد، الأزرق هو المحدد حالياً
     color_row = []
     for s, label, icon in [
         ("primary", "أزرق", "info"),
@@ -313,7 +312,7 @@ def strip_emoji(text: str) -> str:
 
 
 # ============================================================
-# إزالة الهاشتاج واليوزر من نص الرسالة (يظهران في الزر فقط)
+# إزالة الهاشتاج واليوزر من نص الرسالة
 # ============================================================
 MENTION_RE_STRIP = re.compile(r"(?<![\w/@.])@[A-Za-z][A-Za-z0-9_]{3,31}")
 HASHTAG_STRIP = re.compile(r"(?<![\w/])#[\w\u0600-\u06FF_]+", re.UNICODE)
@@ -443,7 +442,6 @@ PROMO = re.compile(
 )
 MARK = "\x00"
 
-# كل الوسوم المسموحة في Rich HTML + مرادفاتها
 KNOWN_TAGS = re.compile(
     r"</?(b|strong|i|em|u|ins|s|strike|del|code|pre|a|mark|sub|sup|blockquote|"
     r"h[1-6]|p|ul|ol|li|details|summary|table|tr|td|th|caption|figure|figcaption|"
@@ -452,7 +450,6 @@ KNOWN_TAGS = re.compile(
     re.I,
 )
 
-# توحيد المرادفات إلى وسوم Rich المعتمدة
 TAG_ALIAS = [
     (re.compile(r"<strong\b([^>]*)>", re.I), r"<b\1>"),
     (re.compile(r"</strong>", re.I), "</b>"),
@@ -507,19 +504,17 @@ def norm_hash(plain: str):
 
 
 # ============================================================
-# تحويل نص → Rich HTML (محسّن)
+# تحويل نص → Rich HTML
 # ============================================================
 def to_rich_html(raw: str) -> str:
     if not raw:
         return ""
     body = raw
-    # إن لم يحتوِ أي وسم معروف نهرّب النص
     if not KNOWN_TAGS.search(body):
         body = pyhtml.escape(body)
     else:
         body = normalize_tags(body)
 
-    # نحفظ وسوم tg-emoji مؤقتاً قبل حذف الإيموجي العادي
     saved = []
     def _save(m):
         saved.append(m.group(0))
@@ -530,7 +525,6 @@ def to_rich_html(raw: str) -> str:
         return saved[int(m.group(1))]
     body = re.sub(r"\x01(\d+)\x01", _restore, body)
 
-    # تقسيم إلى بلوكات
     lines = [ln.rstrip() for ln in body.split("\n")]
     blocks: list[str] = []
     i, n = 0, len(lines)
@@ -540,12 +534,10 @@ def to_rich_html(raw: str) -> str:
             i += 1
             continue
         bare = re.sub(r"<[^>]+>", "", ln)
-        # عنوان قصير
         if len(bare) <= 90 and not re.search(r"[.!؟?]$", bare) and i + 1 < n and lines[i + 1].strip():
             blocks.append(f"<h2>{ln}</h2>")
             i += 1
             continue
-        # قائمة نقطية
         if re.match(r"^[\-\•\*]\s+", ln):
             items = []
             while i < n and re.match(r"^[\-\•\*]\s+", lines[i].strip()):
@@ -553,7 +545,6 @@ def to_rich_html(raw: str) -> str:
                 i += 1
             blocks.append("<ul>" + "".join(items) + "</ul>")
             continue
-        # قائمة مرقّمة
         if re.match(r"^\d+[\.\)]\s+", ln):
             items = []
             while i < n and re.match(r"^\d+[\.\)]\s+", lines[i].strip()):
@@ -561,7 +552,6 @@ def to_rich_html(raw: str) -> str:
                 i += 1
             blocks.append("<ol>" + "".join(items) + "</ol>")
             continue
-        # فقرة
         para = [ln]
         i += 1
         while i < n and lines[i].strip() and not re.match(r"^[\-\•\*]\s+|^\d+[\.\)]\s+", lines[i]):
@@ -693,10 +683,10 @@ async def publish(chat_id, msgs):
     html_text = ""
     if text_msg:
         h = tl_html.unparse(text_msg.raw_text, text_msg.entities or [])
-        h = normalize_tags(h)              # <strong> -> <b> وغيرها
+        h = normalize_tags(h)
         html_text = clean_html(h)
         html_text = strip_emoji(html_text)
-        html_text = remove_hashtags_and_mentions(html_text)  # حذف الهاشتاج واليوزر
+        html_text = remove_hashtags_and_mentions(html_text)
 
     media_msgs = [
         m for m in msgs
@@ -855,7 +845,7 @@ async def add_source(ent) -> str:
 
 
 # ============================================================
-# زر الدخول إلى لوحة التحكم (يظهر في ReplyKeyboard)
+# ReplyKeyboard
 # ============================================================
 def build_reply_menu() -> dict:
     return {
@@ -874,7 +864,6 @@ def build_reply_menu() -> dict:
 async def admin_handler(ev):
     text = (ev.raw_text or "").strip()
 
-    # تعديل نص الزر أو رابطه
     if ev.sender_id in PENDING_EDIT and not text.startswith("/"):
         field = PENDING_EDIT.pop(ev.sender_id)
         cfg = DATA.setdefault("channel_button", {})
@@ -896,7 +885,6 @@ async def admin_handler(ev):
             await ev.reply(f"تم تحديث رابط الزر إلى: {pyhtml.escape(url)}")
             return await send_chbutton_panel(ev.chat_id)
 
-    # إعادة توجيه لإضافة مصدر
     fw = ev.message.fwd_from
     if fw and fw.from_id and isinstance(fw.from_id, types.PeerChannel):
         try:
@@ -915,11 +903,9 @@ async def admin_handler(ev):
             await ev.reply(f"تعذّرت الإضافة: {pyhtml.escape(str(e))}")
             return
 
-    # فتح اللوحة
     if text in ("لوحة التحكم", "/start", "/panel", "/button", "/btn"):
         return await send_main_panel(ev.chat_id)
 
-    # الأوامر النصية الأخرى تبقى متاحة لكنها ليست الطريقة الأساسية
     if not text.startswith("/"):
         return
     cmd, _, arg = text.partition(" ")
@@ -963,14 +949,16 @@ async def admin_handler(ev):
 
 
 # ============================================================
-# معالج Callbacks لوحة التحكم
+# معالج Callbacks — مع التحقق من الأدمن
 # ============================================================
 async def callback_handler(ev):
+    if ev.sender_id != ADMIN_ID:
+        return await ev.answer("غير مصرح", alert=True)
+
     data = ev.data.decode("utf-8", errors="ignore") if ev.data else ""
     if not data:
         return await ev.answer()
 
-    # قائمة رئيسية
     if data == "main:status":
         await ev.answer("الحالة")
         return await send_main_panel(ev.chat_id, ev.message_id)
@@ -1022,7 +1010,6 @@ async def callback_handler(ev):
         await ev.answer()
         return await send_main_panel(ev.chat_id, ev.message_id)
 
-    # زر القناة
     if data.startswith("chbtn:"):
         action = data.split(":", 1)[1]
         cfg = DATA.setdefault("channel_button", {})
@@ -1145,9 +1132,10 @@ async def main():
                 admin_handler,
                 events.NewMessage(from_users=ADMIN_ID, func=lambda e: e.is_private),
             )
+            # إصلاح: CallbackQuery لا يقبل from_users — نستخدم chats + تحقق داخلي
             bot.add_event_handler(
                 callback_handler,
-                events.CallbackQuery(from_users=ADMIN_ID),
+                events.CallbackQuery(chats=ADMIN_ID),
             )
             log.info("بوت التحكم يعمل")
         except Exception as e:
