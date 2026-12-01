@@ -1,18 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-بوت نشر الأخبار لحظة بلحظة - الإصدار 7.0 (Userbot / Telethon)
-
-- يعمل على حسابك الشخصي ويتابع أي قناة أنت مشترك فيها (أو ينضم لها تلقائياً)
-- ينسخ الخبر (نص/صور/فيديو/ملفات/ألبومات) وينشره في قناتك بدون "تم التحويل من"
-- يحذف كل الروابط واليوزرات والأسطر الدعائية، ويضيف توقيع قناتك
-- إضافة المصادر: بإرسال اليوزر/الرابط، أو بإعادة توجيه رسالة من القناة
-- مراقبة مزدوجة: أحداث لحظية + فحص دوري احتياطي (لا يضيع أي خبر)
-- منع التكرار، إعادة محاولة تلقائية، التعامل مع FloodWait
-- حفظ دائم اختياري عبر GitHub Gist (مهم للاستضافات المجانية)
-
-الاستخدام:
-  python bot.py login   -> لتوليد SESSION_STRING (مرة واحدة)
-  python bot.py         -> للتشغيل
+بوت نشر الأخبار لحظة بلحظة - الإصدار 7.1 (Userbot / Telethon)
 """
 
 import os
@@ -24,7 +12,6 @@ import html as pyhtml
 import hashlib
 import asyncio
 import logging
-from io import BytesIO
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -41,15 +28,15 @@ API_ID = int(os.getenv("API_ID", "") or 0)
 API_HASH = os.getenv("API_HASH", "").strip()
 SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 TARGET = os.getenv("TARGET_CHANNEL", "Journalist_Gazan").strip().lstrip("@")
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()          # اختياري: بوت للتحكم
-ADMIN_ID = int(os.getenv("ADMIN_ID", "5152475824") or 0)  # أدمن البوت الاختياري
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "5152475824") or 0)
 GIST_ID = os.getenv("GIST_ID", "").strip()
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 
-POLL_SECONDS = 30          # الفحص الاحتياطي
-POLL_MIN_AGE = 20          # لا يلمس الفحص الاحتياطي الرسائل الأحدث من هذا (تعطى الأولوية للأحداث)
-MAX_AGE_MIN = 30           # لا ينشر رسائل أقدم من هذا (بعد انقطاع مثلاً)
+POLL_SECONDS = 30
+POLL_MIN_AGE = 20
+MAX_AGE_MIN = 30
 DATA_FILE = Path("data.json")
 
 logging.basicConfig(
@@ -64,9 +51,9 @@ log = logging.getLogger("NewsBot")
 # الحالة
 # ============================================================
 DEFAULT = {
-    "sources": {},                       # {peer_id: {"title":..., "username":...}}
-    "baseline": {},                      # {peer_id: آخر رسالة وقت الإضافة}
-    "seen": {},                          # {peer_id: [ids]}
+    "sources": {},
+    "baseline": {},
+    "seen": {},
     "signature": f"📢 @{TARGET}",
     "append_signature": True,
     "blacklist": [],
@@ -76,12 +63,12 @@ DEFAULT = {
 }
 DATA: dict = {}
 DIRTY = False
-LOCK = asyncio.Lock() if False else None  # يُنشأ داخل main
+LOCK = None
 client: TelegramClient = None
 bot: TelegramClient = None
 TARGET_ENT = None
 PREMIUM = False
-RECENT_HASHES: dict = {}  # hash -> timestamp
+RECENT_HASHES: dict = {}
 
 
 def mark_dirty():
@@ -160,7 +147,7 @@ ANCHOR = re.compile(r'<a\s+href="([^"]*)"[^>]*>(.*?)</a>', re.S | re.I)
 URL = re.compile(r'(?:https?://|tg://|www\.|(?:t|telegram)\.me/)[^\s<>"]+', re.I)
 MENTION = re.compile(r"(?<![\w/@.])@[A-Za-z][A-Za-z0-9_]{3,31}")
 PROMO = re.compile(
-    r"(اشترك|إشترك|اشتراك|تابعنا|تابعونا|انضم|انضموا|للانضمام|قناتنا|قناة|رابط|للمزيد|"
+    r"(اشترك|إشترك|اشتراك|تابعنا|تابعونا|انضم|انضموا|للانضمام|قناتنا|رابط|للمزيد|"
     r"المصدر|مصدر|للتواصل|للاعلان|للإعلان|join|subscribe|follow|source|via)",
     re.I,
 )
@@ -194,7 +181,7 @@ def clean_html(h: str) -> str:
 
 def norm_hash(plain: str):
     t = re.sub(r"[\W_]+", "", plain)[:250]
-    if len(t) < 30:
+    if len(t) < 15:
         return None
     return hashlib.md5(t.encode("utf-8")).hexdigest()
 
@@ -227,20 +214,33 @@ async def send_media(msgs, caption_html):
         await safe(lambda: client.send_file(TARGET_ENT, files, caption=caps, parse_mode="html"))
     except Exception as e:
         log.warning(f"إرسال مباشر فشل ({e}) → رفع يدوي")
-        blobs = []
-        for m in msgs:
-            b = BytesIO()
-            await client.download_media(m, file=b)
-            b.seek(0)
-            ext = m.file.ext if m.file and m.file.ext else ""
-            b.name = (m.file.name if m.file and m.file.name else f"file{ext}")
-            blobs.append(b)
-        single = len(blobs) == 1
-        await safe(lambda: client.send_file(
-            TARGET_ENT, blobs if not single else blobs[0], caption=caps, parse_mode="html",
-            voice_note=bool(msgs[0].voice) if single else False,
-            video_note=bool(msgs[0].video_note) if single else False,
-            supports_streaming=True))
+        temp_files = []
+        try:
+            for m in msgs:
+                if m.file and m.file.size and m.file.size > 45 * 1024 * 1024:
+                    log.warning("تخطي ملف أكبر من 45MB لحماية ذاكرة السيرفر")
+                    continue
+                path = await client.download_media(m, file="/tmp/")
+                if path:
+                    temp_files.append(path)
+            if not temp_files:
+                if caption_html:
+                    await send_text(caption_html)
+                return
+            single = len(temp_files) == 1
+            await safe(lambda: client.send_file(
+                TARGET_ENT,
+                temp_files if not single else temp_files[0],
+                caption=caps if not single else caption_html,
+                parse_mode="html",
+                voice_note=bool(msgs[0].voice) if single else False,
+                video_note=bool(msgs[0].video_note) if single else False,
+                supports_streaming=True,
+            ))
+        finally:
+            for p in temp_files:
+                if os.path.exists(p):
+                    os.remove(p)
 
 
 async def publish(chat_id, msgs):
@@ -270,7 +270,7 @@ async def publish(chat_id, msgs):
 
     plain = tl_html.parse(html_text)[0] if html_text else ""
 
-    if DATA["dedup"] and not media_msgs or (DATA["dedup"] and plain):
+    if DATA["dedup"] and plain:
         hh = norm_hash(plain)
         if hh:
             now = time.time()
@@ -316,8 +316,8 @@ async def handle_group(chat_id, msgs):
             return
         for m in new:
             seen.append(m.id)
-        if len(seen) > 500:
-            del seen[: len(seen) - 500]
+        if len(seen) > 200:
+            del seen[: len(seen) - 200]
         mark_dirty()
         try:
             await publish(chat_id, new)
@@ -519,36 +519,44 @@ async def admin_handler(ev):
         )
 
     if cmd == "/pause":
-        DATA["enabled"] = False; mark_dirty()
+        DATA["enabled"] = False
+        mark_dirty()
         return await r("⏸️ تم الإيقاف")
     if cmd == "/resume":
-        DATA["enabled"] = True; mark_dirty()
+        DATA["enabled"] = True
+        mark_dirty()
         return await r("▶️ تم التشغيل")
     if cmd == "/sig":
         if not arg:
             return await r("اكتب: <code>/sig 📢 @Journalist_Gazan</code>")
-        DATA["signature"] = arg; mark_dirty()
+        DATA["signature"] = arg
+        mark_dirty()
         return await r("✅ تم تغيير التوقيع")
     if cmd == "/sigoff":
-        DATA["append_signature"] = False; mark_dirty()
+        DATA["append_signature"] = False
+        mark_dirty()
         return await r("✅ التوقيع معطّل")
     if cmd == "/sigon":
-        DATA["append_signature"] = True; mark_dirty()
+        DATA["append_signature"] = True
+        mark_dirty()
         return await r("✅ التوقيع مفعّل")
     if cmd == "/block":
         w = arg.lower()
         if w and w not in DATA["blacklist"]:
-            DATA["blacklist"].append(w); mark_dirty()
+            DATA["blacklist"].append(w)
+            mark_dirty()
         return await r(f"⛔ أُضيفت: {pyhtml.escape(w)}")
     if cmd == "/unblock":
         w = arg.lower()
         if w in DATA["blacklist"]:
-            DATA["blacklist"].remove(w); mark_dirty()
+            DATA["blacklist"].remove(w)
+            mark_dirty()
         return await r("✅ تم")
     if cmd == "/blocks":
         return await r("⛔ " + (", ".join(DATA["blacklist"]) or "لا توجد كلمات"))
     if cmd == "/dedup":
-        DATA["dedup"] = arg.lower() != "off"; mark_dirty()
+        DATA["dedup"] = arg.lower() != "off"
+        mark_dirty()
         return await r(f"♻️ منع التكرار: {'نعم' if DATA['dedup'] else 'لا'}")
     if cmd == "/test":
         try:
@@ -566,7 +574,6 @@ async def start_ping_server():
         return web.Response(text="Bot is alive!")
     app = web.Application()
     app.router.add_get("/", alive)
-    app.router.add_head("/", alive)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
@@ -618,7 +625,7 @@ async def main():
     PREMIUM = bool(getattr(me, "premium", False))
     log.info(f"✅ الحساب: {me.first_name} (premium={PREMIUM})")
 
-    await client.get_dialogs()  # لملء الكاش وضمان استقبال أحداث القنوات
+    await client.get_dialogs()
 
     try:
         TARGET_ENT = await client.get_entity(TARGET)
@@ -628,10 +635,8 @@ async def main():
 
     client.add_event_handler(on_new, events.NewMessage())
     client.add_event_handler(on_album, events.Album())
-    # التحكم عبر "الرسائل المحفوظة"
     client.add_event_handler(admin_handler, events.NewMessage(chats="me"))
 
-    # التحكم عبر بوت (اختياري)
     if BOT_TOKEN:
         try:
             bot = make_client(StringSession())
