@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-بوت نشر الأخبار الاحترافي - الإصدار 10.0
-36 ميزة مختارة: قوالب، فلترة، إحصائيات، لوحة تحكم، إشعارات، بث متعدد، ترجمة
+بوت نشر الأخبار الاحترافي - الإصدار 10.1
+إصلاحات: النشر التلقائي، fallback صحيح لـ Telethon، فحص admin، لوغ تشخيصي
 """
 
 import os
@@ -38,9 +38,10 @@ GIST_ID = os.getenv("GIST_ID", "").strip()
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 
-POLL_SECONDS = 30
-POLL_MIN_AGE = 20
-MAX_AGE_MIN = 180
+# ✅ إصلاح: قللنا الفجوة لزيادة فرص النشر
+POLL_SECONDS = 15
+POLL_MIN_AGE = 5
+MAX_AGE_MIN = 1440  # 24 ساعة (كان 180 = 3 ساعات)
 DATA_FILE = Path("data.json")
 
 VALID_STYLES = {"primary", "success", "danger", "link"}
@@ -55,7 +56,7 @@ log = logging.getLogger("NewsBot")
 
 
 # ============================================================
-# كتالوج الإيموجي البريميوم
+# كتالوج الإيموجي
 # ============================================================
 PREMIUM_EMOJI = {
     "megaphone":  ("5424818078833715060", "📣"),
@@ -167,32 +168,32 @@ async def edit_rich(chat_id, message_id, html_text, reply_markup=None, media=Non
 
 
 # ============================================================
-# الإعدادات الافتراضية الكاملة
+# الإعدادات الافتراضية
 # ============================================================
 DEFAULT = {
-    "sources": {},         # key -> {title, username, enabled, stats}
+    "sources": {},
     "baseline": {},
     "seen": {},
-    "blacklist": [],       # [{word, replacement}]
-    "replacements": [],    # [{from, to}]
-    "keywords_color": [],  # [{word, color}]
+    "blacklist": [],
+    "replacements": [],
+    "keywords_color": [],
     "enabled": True,
     "dedup": True,
-    "lang": "ar",          # ar / en
-    "template": "classic", # classic / modern / colorful / minimal / detailed
+    "lang": "ar",
+    "template": "classic",
     "prefix": "",
     "suffix": "",
-    "time_format": "",     # مثال: "%H:%M %d/%m/%Y"
+    "time_format": "",
     "hide_source_links": True,
     "convert_mentions": True,
     "strip_emoji": True,
     "auto_markdown": True,
     "cross_source_dedup": True,
-    "default_image": None,  # file_id أو URL
+    "default_image": None,
     "translate": {"enabled": False, "to": "ar"},
     "filters": {
         "lang": {"enabled": False, "allowed": ["ar", "en"]},
-        "media": {"enabled": False, "mode": "with"},  # with / without
+        "media": {"enabled": False, "mode": "with"},
         "time": {"enabled": False, "start": "00:00", "end": "23:59"},
     },
     "notifications": {
@@ -202,8 +203,8 @@ DEFAULT = {
         "on_conn_lost": True,
     },
     "broadcast": {
-        "extra_channels": [],   # قنوات إضافية
-        "fallback_channel": "", # قناة احتياطية
+        "extra_channels": [],
+        "fallback_channel": "",
     },
     "source_button": {
         "enabled": True,
@@ -213,8 +214,8 @@ DEFAULT = {
     },
     "stats": {
         "posted": 0, "skipped": 0, "errors": 0,
-        "per_source": {},  # key -> {posted, skipped, errors}
-        "history": [],     # [{ts, source, preview}]
+        "per_source": {},
+        "history": [],
         "since": datetime.now().isoformat(),
     },
 }
@@ -249,7 +250,6 @@ def load_local():
             deep_merge(d, json.loads(DATA_FILE.read_text(encoding="utf-8")))
         except Exception as e:
             log.error(f"قراءة data.json فشلت: {e}")
-    # تطبيع blacklist القديمة
     new_bl = []
     for item in d.get("blacklist", []):
         if isinstance(item, str):
@@ -258,7 +258,6 @@ def load_local():
             new_bl.append({"word": item["word"],
                            "replacement": item.get("replacement", "")})
     d["blacklist"] = new_bl
-    # تطبيع sources
     for k, v in list(d.get("sources", {}).items()):
         if "enabled" not in v:
             v["enabled"] = True
@@ -392,7 +391,6 @@ def remove_mentions(text: str) -> str:
 
 
 def convert_mentions_to_links(text: str) -> str:
-    """تحويل @user إلى رابط tg://resolve."""
     if not text:
         return text
     def rep(m):
@@ -451,9 +449,6 @@ def detect_lang(text: str) -> str:
     return "ar"
 
 
-# ============================================================
-# تطبيق الإعدادات على النص
-# ============================================================
 def apply_replacements(text: str) -> str:
     for item in DATA.get("replacements", []):
         frm = item.get("from")
@@ -466,13 +461,10 @@ def apply_replacements(text: str) -> str:
 def apply_keyword_colors(text: str) -> str:
     for item in DATA.get("keywords_color", []):
         w = item.get("word")
-        color = item.get("color", "#FFFF00")
         if not w:
             continue
         pattern = re.compile(rf"\b{re.escape(w)}\b", re.I)
-        def rep(m):
-            return f'<mark style="background:{color}">{m.group(0)}</mark>'
-        text = pattern.sub(rep, text)
+        text = pattern.sub(lambda m: f"<mark>{m.group(0)}</mark>", text)
     return text
 
 
@@ -497,46 +489,28 @@ def apply_prefix_suffix(text: str) -> str:
     return text
 
 
-# ============================================================
-# القوالب
-# ============================================================
 TEMPLATES = {
-    "classic": {
-        "title_tag": "h2",
-        "wrap": lambda body: f"<div>{body}</div>",
-        "desc": "كلاسيكي: عنوان بارز + نص عادي",
-    },
-    "modern": {
-        "title_tag": "h3",
-        "wrap": lambda body: f"<blockquote>{body}</blockquote>",
-        "desc": "حديث: نص داخل اقتباس",
-    },
-    "colorful": {
-        "title_tag": "h2",
-        "wrap": lambda body: f"<p><mark>{body}</mark></p>",
-        "desc": "ملون: خلفية صفراء للنص",
-    },
-    "minimal": {
-        "title_tag": "p",
-        "wrap": lambda body: body,
-        "desc": "مصغر: بلا تنسيق إضافي",
-    },
-    "detailed": {
-        "title_tag": "h2",
-        "wrap": lambda body: f"<details open><summary>الخبر</summary>{body}</details>",
-        "desc": "مفصّل: قابل للطي",
-    },
+    "classic": {"desc": "كلاسيكي: عنوان بارز + نص عادي"},
+    "modern": {"desc": "حديث: نص داخل اقتباس"},
+    "colorful": {"desc": "ملون: خلفية صفراء للنص"},
+    "minimal": {"desc": "مصغر: بلا تنسيق إضافي"},
+    "detailed": {"desc": "مفصّل: قابل للطي"},
 }
 
 
 def apply_template(body_html: str) -> str:
-    tpl = TEMPLATES.get(DATA.get("template", "classic"), TEMPLATES["classic"])
-    return tpl["wrap"](body_html)
+    tpl = DATA.get("template", "classic")
+    if tpl == "modern":
+        return f"<blockquote>{body_html}</blockquote>"
+    if tpl == "colorful":
+        return f"<p><mark>{body_html}</mark></p>"
+    if tpl == "minimal":
+        return body_html
+    if tpl == "detailed":
+        return f"<details open><summary>الخبر</summary>{body_html}</details>"
+    return body_html
 
 
-# ============================================================
-# الترجمة (Google Translate المجاني)
-# ============================================================
 async def translate_text(text: str, to: str = "ar") -> str:
     if not text:
         return text
@@ -553,9 +527,18 @@ async def translate_text(text: str, to: str = "ar") -> str:
     return text
 
 
-# ============================================================
-# تحويل نص → Rich HTML
-# ============================================================
+# ✅ إصلاح: fallback صحيح للـ Telethon (يحوّل h2/table إلى تنسيق مدعوم)
+def to_telethon_html(rich_html: str) -> str:
+    """يحوّل Rich HTML إلى HTML مدعوم في Telethon (بدون h2/table/details)."""
+    h = rich_html
+    h = re.sub(r"<h[1-6][^>]*>(.*?)</h[1-6]>", r"<b>\1</b>", h, flags=re.S | re.I)
+    h = re.sub(r"</?(table|tr|td|th|caption|thead|tbody)[^>]*>", "", h, flags=re.I)
+    h = re.sub(r"</?(details|summary|figure|figcaption|aside|footer|cite)[^>]*>", "", h, flags=re.I)
+    h = re.sub(r"<mark[^>]*>(.*?)</mark>", r"<u>\1</u>", h, flags=re.S | re.I)
+    h = re.sub(r"</?(div|span)[^>]*>", "", h, flags=re.I)
+    return h
+
+
 def to_rich_html(raw: str) -> str:
     if not raw:
         return ""
@@ -611,9 +594,6 @@ def to_rich_html(raw: str) -> str:
     return "".join(blocks) if blocks else f"<p>{body}</p>"
 
 
-# ============================================================
-# فلترة
-# ============================================================
 def match_blacklist(raw_text: str) -> dict | None:
     if not raw_text:
         return None
@@ -640,8 +620,7 @@ def passes_lang_filter(text: str) -> bool:
     f = DATA["filters"]["lang"]
     if not f.get("enabled"):
         return True
-    lang = detect_lang(text)
-    return lang in f.get("allowed", ["ar", "en"])
+    return detect_lang(text) in f.get("allowed", ["ar", "en"])
 
 
 def passes_media_filter(has_media: bool) -> bool:
@@ -659,25 +638,17 @@ def build_source_button() -> dict | None:
     cfg = DATA.get("source_button", {})
     if not cfg.get("enabled", True):
         return None
-    text = strip_emoji(cfg.get("text") or "المصدر")
-    if not text:
-        text = "المصدر"
+    text = strip_emoji(cfg.get("text") or "المصدر") or "المصدر"
     style = cfg.get("style", "link")
     if style not in VALID_STYLES:
         style = "link"
     url = cfg.get("url") or f"https://t.me/{TARGET}"
-    return {"inline_keyboard": [[
-        {"text": text, "style": style, "url": url}
-    ]]}
+    return {"inline_keyboard": [[{"text": text, "style": style, "url": url}]]}
 
 
-# ============================================================
-# الإشعارات
-# ============================================================
 async def notify(kind: str, text: str):
     cfg = DATA.get("notifications", {})
-    key = f"on_{kind}"
-    if not cfg.get(key):
+    if not cfg.get(f"on_{kind}"):
         return
     if not bot or not ADMIN_IDS:
         return
@@ -688,10 +659,7 @@ async def notify(kind: str, text: str):
             pass
 
 
-# ============================================================
-# الإرسال
-# ============================================================
-async def safe(fn, tries=4):
+async def safe(fn, tries=3):
     for _ in range(tries):
         try:
             return await fn()
@@ -703,52 +671,11 @@ async def safe(fn, tries=4):
             await asyncio.sleep(3)
         except errors.RPCError as e:
             log.error(f"RPC: {e}")
-            return None
+            raise
     return await fn()
 
 
-async def _tg_send(target_ent, html_text: str, reply_markup=None):
-    return await safe(lambda: client.send_message(
-        target_ent, html_text[:4096], parse_mode="html",
-        link_preview=False, buttons=reply_markup))
-
-
-async def _tg_send_media(target_ent, msgs, caption_html: str, reply_markup=None):
-    files = msgs if len(msgs) > 1 else msgs[0]
-    caps = ([caption_html] + [""] * (len(msgs) - 1)) if len(msgs) > 1 else caption_html
-    try:
-        await safe(lambda: client.send_file(
-            target_ent, files, caption=caps, parse_mode="html",
-            buttons=reply_markup))
-    except Exception as e:
-        log.warning(f"إرسال وسائط فشل ({e})")
-        temp_files = []
-        try:
-            for m in msgs:
-                if m.file and m.file.size and m.file.size > 45 * 1024 * 1024:
-                    log.warning("تخطي ملف > 45MB")
-                    continue
-                path = await client.download_media(m, file="/tmp/")
-                if path:
-                    temp_files.append(path)
-            if not temp_files:
-                if caption_html:
-                    await _tg_send(target_ent, caption_html, reply_markup)
-                return
-            single = len(temp_files) == 1
-            await safe(lambda: client.send_file(
-                target_ent,
-                temp_files if not single else temp_files[0],
-                caption=caps if not single else caption_html,
-                parse_mode="html",
-                buttons=reply_markup,
-            ))
-        finally:
-            for p in temp_files:
-                if os.path.exists(p):
-                    os.remove(p)
-
-
+# ✅ إصلاح: fallback يستخدم to_telethon_html
 async def send_to_channel(target_ent, html_text: str, msgs=None, reply_markup=None):
     rich = to_rich_html(html_text)
     if BOT_TOKEN:
@@ -768,8 +695,7 @@ async def send_to_channel(target_ent, html_text: str, msgs=None, reply_markup=No
                     except Exception:
                         continue
                 if media_items:
-                    cap = rich
-                    rich_html = "".join(html_media_blocks) + (f"<p>{cap}</p>" if cap else "")
+                    rich_html = "".join(html_media_blocks) + (f"<p>{rich}</p>" if rich else "")
                     res = await send_rich(target_ent, rich_html, media=media_items, reply_markup=reply_markup)
                     if res.get("ok"):
                         return res
@@ -780,14 +706,21 @@ async def send_to_channel(target_ent, html_text: str, msgs=None, reply_markup=No
         except Exception as e:
             log.warning(f"Rich: {e}")
     # fallback
-    if msgs:
-        return await _tg_send_media(target_ent, msgs, html_text, reply_markup)
-    return await _tg_send(target_ent, html_text, reply_markup)
+    telethon_html = to_telethon_html(html_text)
+    try:
+        if msgs:
+            files = msgs if len(msgs) > 1 else msgs[0]
+            caps = ([telethon_html] + [""] * (len(msgs) - 1)) if len(msgs) > 1 else telethon_html
+            return await client.send_file(target_ent, files, caption=caps, parse_mode="html",
+                                          buttons=reply_markup)
+        return await client.send_message(target_ent, telethon_html[:4096],
+                                         parse_mode="html", link_preview=False,
+                                         buttons=reply_markup)
+    except Exception as e:
+        log.error(f"Telethon fallback فشل: {e}")
+        raise
 
 
-# ============================================================
-# النشر
-# ============================================================
 async def publish(source_key, msgs):
     if not passes_time_filter():
         DATA["stats"]["skipped"] += 1
@@ -858,7 +791,6 @@ async def publish(source_key, msgs):
                 return
             RECENT_HASHES[hh] = now
 
-    # بناء قائمة القنوات (رئيسية + إضافية + احتياطية)
     targets = [TARGET_ENT]
     for ch in DATA["broadcast"].get("extra_channels", []):
         try:
@@ -892,6 +824,7 @@ async def publish(source_key, msgs):
     if len(DATA["stats"]["history"]) > 100:
         DATA["stats"]["history"] = DATA["stats"]["history"][-100:]
     mark_dirty()
+    log.info(f"✅ نُشر من: {src_title}")
     await notify("post", f"<p>✅ نُشر من: <b>{pyhtml.escape(src_title)}</b></p>")
 
 
@@ -918,13 +851,14 @@ async def handle_group(chat_id, msgs):
             await publish(key, new)
         except Exception as e:
             DATA["stats"]["errors"] += 1
+            ps = DATA["stats"]["per_source"].setdefault(key, {"posted": 0, "skipped": 0, "errors": 0})
+            ps["errors"] += 1
             log.error(f"فشل النشر: {e}", exc_info=True)
-            await notify("error", f"<p>❌ فشل نشر من <code>{pyhtml.escape(key)}</code>: {pyhtml.escape(str(e)[:100])}</p>")
+            await notify("error",
+                         f"<p>❌ فشل نشر من <code>{pyhtml.escape(key)}</code>:</p>"
+                         f"<pre>{pyhtml.escape(str(e)[:200])}</pre>")
 
 
-# ============================================================
-# المراقبة
-# ============================================================
 async def on_new(ev):
     m = ev.message
     if ev.is_private or m.grouped_id:
@@ -938,6 +872,7 @@ async def on_album(ev):
         await handle_group(ev.chat_id, list(ev.messages))
 
 
+# ✅ إصلاح: poller مع لوغ تشخيصي
 async def poller():
     last_conn = True
     while True:
@@ -945,18 +880,20 @@ async def poller():
         try:
             if not client.is_connected():
                 if last_conn:
-                    await notify("conn_lost", "<p>⚠️ انقطع الاتصال بـ Telegram — إعادة محاولة...</p>")
+                    await notify("conn_lost", "<p>⚠️ انقطع الاتصال — إعادة محاولة...</p>")
                     last_conn = False
                 await client.connect()
+                continue
             else:
                 if not last_conn:
                     last_conn = True
+                    log.info("✅ استُعيد الاتصال")
             now = datetime.now(timezone.utc)
             for key in list(DATA["sources"]):
                 if not DATA["sources"][key].get("enabled", True):
                     continue
                 try:
-                    msgs = await client.get_messages(int(key), limit=30)
+                    msgs = await client.get_messages(int(key), limit=20)
                 except Exception as e:
                     log.warning(f"poll {key}: {e}")
                     continue
@@ -967,19 +904,18 @@ async def poller():
                     and (now - m.date) < timedelta(minutes=MAX_AGE_MIN)
                     and (now - m.date) > timedelta(seconds=POLL_MIN_AGE)
                 ]
+                if fresh:
+                    log.info(f"🔍 poll {key}: {len(fresh)} رسالة جديدة (baseline={base}, max_id={msgs[0].id if msgs else 0})")
                 groups = {}
                 for m in fresh:
                     groups.setdefault(m.grouped_id or f"s{m.id}", []).append(m)
                 for g in sorted(groups.values(), key=lambda g: g[0].id):
                     await handle_group(int(key), g)
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.5)
         except Exception as e:
-            log.error(f"poller: {e}")
+            log.error(f"poller: {e}", exc_info=True)
 
 
-# ============================================================
-# إدارة المصادر
-# ============================================================
 async def resolve_and_join(token: str):
     token = token.strip().strip(",;")
     m = re.match(r"(?:https?://)?(?:t|telegram)\.me/(?:joinchat/|\+)([\w-]+)", token)
@@ -1022,13 +958,38 @@ async def add_source(ent) -> str:
 
 
 # ============================================================
-# ReplyKeyboard — الأزرار الديناميكية
+# ✅ إصلاح: زر "نشر الأخبار الحالية" لاختبار النشر الفوري
+# ============================================================
+async def fetch_and_publish_now(ev):
+    """ينشر آخر 3 أخبار من كل مصدر فوراً (للاختبار)."""
+    count = 0
+    errors = 0
+    for key in list(DATA["sources"]):
+        if not DATA["sources"][key].get("enabled", True):
+            continue
+        try:
+            msgs = await client.get_messages(int(key), limit=3)
+            for m in sorted(msgs, key=lambda x: x.id):
+                try:
+                    await handle_group(int(key), [m])
+                    count += 1
+                except Exception as e:
+                    errors += 1
+                    log.warning(f"fetch_now {key}: {e}")
+        except Exception as e:
+            log.warning(f"fetch_now {key}: {e}")
+    await _reply(ev, f"<p>✅ حاولت نشر {count} رسالة — أخطاء: {errors}</p>", kb_menu())
+
+
+# ============================================================
+# ReplyKeyboard
 # ============================================================
 def kb_menu() -> dict:
     return {
         "keyboard": [
             [{"text": "📊 الحالة"}, {"text": "📡 المصادر"}],
             [{"text": "⏸ إيقاف"} if DATA.get("enabled") else {"text": "▶ تشغيل"}],
+            [{"text": "🚀 نشر فوري"}],
             [{"text": "🎨 القوالب"}, {"text": "🔤 المحتوى"}],
             [{"text": "🔍 الفلاتر"}, {"text": "🔔 الإشعارات"}],
             [{"text": "📜 السجل"}, {"text": "⚙ إعدادات"}],
@@ -1036,7 +997,6 @@ def kb_menu() -> dict:
         ],
         "resize_keyboard": True,
         "is_persistent": True,
-        "input_field_placeholder": "اختر من الأزرار",
     }
 
 
@@ -1051,77 +1011,61 @@ def kb_sources() -> dict:
 
 
 def kb_content() -> dict:
-    rows = [
+    return {"keyboard": [
         [{"text": "➕ إضافة كلمة محظورة"}],
         [{"text": "🔁 إضافة استبدال"}],
         [{"text": "🎨 كلمة ملونة"}],
         [{"text": "📋 عرض كل المحتوى"}],
         [{"text": "🔙 رجوع"}],
-    ]
-    return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
+    ], "resize_keyboard": True, "is_persistent": True}
 
 
 def kb_filters() -> dict:
     f_lang = DATA["filters"]["lang"]["enabled"]
     f_media = DATA["filters"]["media"]["enabled"]
     f_time = DATA["filters"]["time"]["enabled"]
-    return {
-        "keyboard": [
-            [{"text": f"{'⏸' if f_lang else '▶'} فلترة اللغة"}],
-            [{"text": f"{'⏸' if f_media else '▶'} فلترة الوسائط"}],
-            [{"text": f"{'⏸' if f_time else '▶'} فلترة الوقت"}],
-            [{"text": f"{'⏸' if DATA['dedup'] else '▶'} منع التكرار"}],
-            [{"text": "🔙 رجوع"}],
-        ],
-        "resize_keyboard": True,
-        "is_persistent": True,
-    }
+    return {"keyboard": [
+        [{"text": f"{'⏸' if f_lang else '▶'} فلترة اللغة"}],
+        [{"text": f"{'⏸' if f_media else '▶'} فلترة الوسائط"}],
+        [{"text": f"{'⏸' if f_time else '▶'} فلترة الوقت"}],
+        [{"text": f"{'⏸' if DATA['dedup'] else '▶'} منع التكرار"}],
+        [{"text": "🔙 رجوع"}],
+    ], "resize_keyboard": True, "is_persistent": True}
 
 
 def kb_notifications() -> dict:
     n = DATA.get("notifications", {})
-    return {
-        "keyboard": [
-            [{"text": f"{'⏸' if n.get('on_post') else '▶'} عند النشر"}],
-            [{"text": f"{'⏸' if n.get('on_error') else '▶'} عند خطأ"}],
-            [{"text": f"{'⏸' if n.get('on_blocked') else '▶'} عند كلمة محظورة"}],
-            [{"text": f"{'⏸' if n.get('on_conn_lost') else '▶'} عند انقطاع الاتصال"}],
-            [{"text": "🔙 رجوع"}],
-        ],
-        "resize_keyboard": True,
-        "is_persistent": True,
-    }
+    return {"keyboard": [
+        [{"text": f"{'⏸' if n.get('on_post') else '▶'} عند النشر"}],
+        [{"text": f"{'⏸' if n.get('on_error') else '▶'} عند خطأ"}],
+        [{"text": f"{'⏸' if n.get('on_blocked') else '▶'} عند كلمة محظورة"}],
+        [{"text": f"{'⏸' if n.get('on_conn_lost') else '▶'} عند انقطاع الاتصال"}],
+        [{"text": "🔙 رجوع"}],
+    ], "resize_keyboard": True, "is_persistent": True}
 
 
 def kb_templates() -> dict:
     cur = DATA.get("template", "classic")
     rows = []
-    for key in TEMPLATES:
+    for key, info in TEMPLATES.items():
         mark = "✅" if cur == key else "  "
-        rows.append([{"text": f"{mark} {key}"}])
+        rows.append([{"text": f"{mark} {key} - {info['desc'][:20]}"}])
     rows.append([{"text": "🔙 رجوع"}])
     return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
 
 
 def kb_settings() -> dict:
-    return {
-        "keyboard": [
-            [{"text": "✏ البادئة"}, {"text": "✏ اللاحقة"}],
-            [{"text": "⏰ تنسيق الوقت"}],
-            [{"text": "🔗 زر المصدر"}],
-            [{"text": "🖼 صورة افتراضية"}],
-            [{"text": "🌐 الترجمة"}],
-            [{"text": "📢 قنوات البث"}],
-            [{"text": "🔙 رجوع"}],
-        ],
-        "resize_keyboard": True,
-        "is_persistent": True,
-    }
+    return {"keyboard": [
+        [{"text": "✏ البادئة"}, {"text": "✏ اللاحقة"}],
+        [{"text": "⏰ تنسيق الوقت"}],
+        [{"text": "🔗 زر المصدر"}],
+        [{"text": "🖼 صورة افتراضية"}],
+        [{"text": "🌐 الترجمة"}],
+        [{"text": "📢 قنوات البث"}],
+        [{"text": "🔙 رجوع"}],
+    ], "resize_keyboard": True, "is_persistent": True}
 
 
-# ============================================================
-# العرض
-# ============================================================
 async def _reply(ev_or_chat, html_text, reply_markup):
     chat_id = getattr(ev_or_chat, "chat_id", ev_or_chat)
     rich = to_rich_html(html_text)
@@ -1133,10 +1077,10 @@ async def _reply(ev_or_chat, html_text, reply_markup):
         except Exception:
             pass
     try:
-        await bot.send_message(chat_id, strip_emoji(html_text), parse_mode="html",
-                               buttons=reply_markup)
-    except Exception:
-        pass
+        await bot.send_message(chat_id, to_telethon_html(html_text)[:4096],
+                               parse_mode="html", buttons=reply_markup)
+    except Exception as e:
+        log.warning(f"_reply fallback: {e}")
 
 
 async def show_main(ev_or_chat):
@@ -1151,14 +1095,12 @@ async def show_main(ev_or_chat):
         f"<tr><td>أخطاء</td><td>{s.get('errors', 0)}</td></tr>"
         f"<tr><td>القالب</td><td>{DATA.get('template')}</td></tr>"
         f"<tr><td>اللغة</td><td>{DATA.get('lang')}</td></tr>"
+        f"<tr><td>Rich API</td><td>{'مفعّل' if BOT_TOKEN else 'معطّل'}</td></tr>"
         "</table>"
     )
     await _reply(ev_or_chat, txt, kb_menu())
 
 
-# ============================================================
-# معالج الأزرار
-# ============================================================
 async def button_handler(ev):
     text = (ev.raw_text or "").strip()
     if not text:
@@ -1173,7 +1115,6 @@ async def button_handler(ev):
             return await show_main(ev)
         return await _handle_pending(ev, st, text)
 
-    # ======== القائمة الرئيسية ========
     if text == "📊 الحالة":
         return await show_main(ev)
     if text == "📡 المصادر":
@@ -1182,9 +1123,10 @@ async def button_handler(ev):
         DATA["enabled"] = not DATA.get("enabled", True)
         mark_dirty()
         return await show_main(ev)
+    if text == "🚀 نشر فوري":
+        return await fetch_and_publish_now(ev)
     if text == "🎨 القوالب":
-        lines = "\n".join(f"<li><p><b>{k}</b>: {v['desc']}</p></li>" for k, v in TEMPLATES.items())
-        return await _reply(ev, f"<h2>🎨 القوالب</h2><ul>{lines}</ul>", kb_templates())
+        return await _reply(ev, "<h2>🎨 القوالب</h2>", kb_templates())
     if text == "🔤 المحتوى":
         return await _reply(ev, "<h2>🔤 إدارة المحتوى</h2>", kb_content())
     if text == "🔍 الفلاتر":
@@ -1213,23 +1155,25 @@ async def button_handler(ev):
     if text == "❓ مساعدة":
         return await _reply(ev, (
             "<h2>❓ المساعدة</h2>"
-            "<p>كل الأوامر أصبحت أزراراً. اختر من القوائم.</p>"
+            "<p>كل الأوامر أزرار. اختر من القوائم.</p>"
+            "<p>لاختبار النشر الفوري اضغط <b>🚀 نشر فوري</b>.</p>"
         ), kb_menu())
 
-    # ======== القوالب ========
-    if text.strip("✅ ").strip() in TEMPLATES:
-        key = text.strip("✅ ").strip()
-        DATA["template"] = key
-        mark_dirty()
-        return await _reply(ev, f"<p>تم اختيار القالب: <b>{key}</b></p>", kb_templates())
+    if text.strip("✅ ") in TEMPLATES or any(t in text for t in TEMPLATES):
+        for k in TEMPLATES:
+            if k in text:
+                DATA["template"] = k
+                mark_dirty()
+                return await _reply(ev, f"<p>تم اختيار القالب: <b>{k}</b></p>", kb_templates())
 
-    # ======== المصادر ========
     if text == "➕ إضافة مصدر":
         PENDING[ev.sender_id] = {"action": "add_source"}
-        return await _reply(ev, "<p>أرسل يوزر القناة أو رابطها.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل يوزر القناة أو رابطها.</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "➖ حذف مصدر":
         PENDING[ev.sender_id] = {"action": "del_source"}
-        return await _reply(ev, "<p>أرسل رقم المصدر أو يوزره.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل رقم المصدر أو يوزره.</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text.startswith(("✅ ", "⏸ ")) and ". " in text:
         idx = text.split(". ", 1)[0].lstrip("✅⏸ ")
         if idx.isdigit():
@@ -1239,106 +1183,123 @@ async def button_handler(ev):
                 k = keys[i]
                 DATA["sources"][k]["enabled"] = not DATA["sources"][k].get("enabled", True)
                 mark_dirty()
-                return await _reply(ev, f"<p>{'✅ مفعّل' if DATA['sources'][k]['enabled'] else '⏸ متوقف'}: {pyhtml.escape(DATA['sources'][k]['title'])}</p>", kb_sources())
+                return await _reply(ev,
+                    f"<p>{'✅ مفعّل' if DATA['sources'][k]['enabled'] else '⏸ متوقف'}: "
+                    f"{pyhtml.escape(DATA['sources'][k]['title'])}</p>", kb_sources())
 
-    # ======== المحتوى ========
     if text == "➕ إضافة كلمة محظورة":
         PENDING[ev.sender_id] = {"action": "bl_word"}
-        return await _reply(ev, "<p>أرسل الكلمة.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل الكلمة.</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "🔁 إضافة استبدال":
         PENDING[ev.sender_id] = {"action": "rep_from"}
-        return await _reply(ev, "<p>أرسل الكلمة الأصلية.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل الكلمة الأصلية.</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "🎨 كلمة ملونة":
         PENDING[ev.sender_id] = {"action": "color_word"}
-        return await _reply(ev, "<p>أرسل الكلمة المراد تلوينها.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل الكلمة.</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "📋 عرض كل المحتوى":
-        bl = "".join(f"<tr><td>{i}</td><td>{pyhtml.escape(it['word'])}</td><td>{pyhtml.escape(it.get('replacement','—'))}</td></tr>" for i, it in enumerate(DATA['blacklist'], 1))
-        rep = "".join(f"<tr><td>{pyhtml.escape(it['from'])}</td><td>{pyhtml.escape(it['to'])}</td></tr>" for it in DATA.get('replacements', []))
-        col = "".join(f"<tr><td>{pyhtml.escape(it['word'])}</td><td>{pyhtml.escape(it['color'])}</td></tr>" for it in DATA.get('keywords_color', []))
+        bl = "".join(f"<tr><td>{i}</td><td>{pyhtml.escape(it['word'])}</td>"
+                     f"<td>{pyhtml.escape(it.get('replacement','—'))}</td></tr>"
+                     for i, it in enumerate(DATA['blacklist'], 1))
+        rep = "".join(f"<tr><td>{pyhtml.escape(it['from'])}</td>"
+                      f"<td>{pyhtml.escape(it['to'])}</td></tr>"
+                      for it in DATA.get('replacements', []))
         return await _reply(ev, (
             "<h2>📋 المحتوى</h2>"
-            "<h3>كلمات محظورة</h3><table><tr><th>#</th><th>كلمة</th><th>بديل</th></tr>" + bl + "</table>"
-            "<h3>استبدالات</h3><table><tr><th>من</th><th>إلى</th></tr>" + rep + "</table>"
-            "<h3>كلمات ملونة</h3><table><tr><th>كلمة</th><th>لون</th></tr>" + col + "</table>"
+            "<h3>محظور</h3><table><tr><th>#</th><th>كلمة</th><th>بديل</th></tr>"
+            + bl + "</table>"
+            "<h3>استبدالات</h3><table><tr><th>من</th><th>إلى</th></tr>"
+            + rep + "</table>"
         ), kb_content())
 
-    # ======== الفلاتر ========
     if "فلترة اللغة" in text:
         DATA["filters"]["lang"]["enabled"] = not DATA["filters"]["lang"]["enabled"]
         mark_dirty()
-        return await _reply(ev, "<p>تم التبديل</p>", kb_filters())
+        return await _reply(ev, "<p>تم</p>", kb_filters())
     if "فلترة الوسائط" in text:
         DATA["filters"]["media"]["enabled"] = not DATA["filters"]["media"]["enabled"]
         mark_dirty()
-        return await _reply(ev, "<p>تم التبديل</p>", kb_filters())
+        return await _reply(ev, "<p>تم</p>", kb_filters())
     if "فلترة الوقت" in text:
         DATA["filters"]["time"]["enabled"] = not DATA["filters"]["time"]["enabled"]
         mark_dirty()
-        return await _reply(ev, "<p>تم التبديل</p>", kb_filters())
+        return await _reply(ev, "<p>تم</p>", kb_filters())
     if "منع التكرار" in text:
         DATA["dedup"] = not DATA["dedup"]
         mark_dirty()
-        return await _reply(ev, "<p>تم التبديل</p>", kb_filters())
+        return await _reply(ev, "<p>تم</p>", kb_filters())
 
-    # ======== الإشعارات ========
     for key, label in [
-        ("on_post", "عند النشر"),
-        ("on_error", "عند خطأ"),
-        ("on_blocked", "عند كلمة محظورة"),
-        ("on_conn_lost", "عند انقطاع الاتصال"),
+        ("on_post", "عند النشر"), ("on_error", "عند خطأ"),
+        ("on_blocked", "عند كلمة محظورة"), ("on_conn_lost", "عند انقطاع الاتصال"),
     ]:
         if label in text:
             DATA["notifications"][key] = not DATA["notifications"].get(key)
             mark_dirty()
-            return await _reply(ev, "<p>تم التبديل</p>", kb_notifications())
+            return await _reply(ev, "<p>تم</p>", kb_notifications())
 
-    # ======== الإعدادات ========
     if text == "✏ البادئة":
         PENDING[ev.sender_id] = {"action": "set_prefix"}
-        return await _reply(ev, "<p>أرسل البادئة.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل البادئة ('-' للإلغاء).</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "✏ اللاحقة":
         PENDING[ev.sender_id] = {"action": "set_suffix"}
-        return await _reply(ev, "<p>أرسل اللاحقة.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل اللاحقة ('-' للإلغاء).</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "⏰ تنسيق الوقت":
         PENDING[ev.sender_id] = {"action": "set_time_format"}
-        return await _reply(ev, "<p>أرسل تنسيق الوقت (مثال: %H:%M %d/%m/%Y). أرسل '-' للإلغاء.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل تنسيق الوقت (مثال: %H:%M %d/%m/%Y، '-' للإلغاء).</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "🔗 زر المصدر":
-        return await _reply(ev, "<h2>🔗 زر المصدر</h2><table>"
-                                f"<tr><td>الاسم</td><td>{pyhtml.escape(DATA['source_button'].get('text',''))}</td></tr>"
-                                f"<tr><td>اللون</td><td>{DATA['source_button'].get('style')}</td></tr>"
-                                f"<tr><td>الرابط</td><td>{pyhtml.escape(DATA['source_button'].get('url',''))}</td></tr>"
-                                "</table>",
-                            {"keyboard": [
-                                [{"text": "✏ تغيير الاسم"}, {"text": "🔗 تغيير الرابط"}],
-                                [{"text": "🎨 تغيير اللون"}],
-                                [{"text": "🔙 رجوع"}],
-                            ], "resize_keyboard": True})
+        return await _reply(ev,
+            "<h2>🔗 زر المصدر</h2><table>"
+            f"<tr><td>الاسم</td><td>{pyhtml.escape(DATA['source_button'].get('text',''))}</td></tr>"
+            f"<tr><td>اللون</td><td>{DATA['source_button'].get('style')}</td></tr>"
+            f"<tr><td>الرابط</td><td>{pyhtml.escape(DATA['source_button'].get('url',''))}</td></tr>"
+            "</table>",
+            {"keyboard": [
+                [{"text": "✏ تغيير الاسم"}, {"text": "🔗 تغيير الرابط"}],
+                [{"text": "🎨 تغيير اللون"}],
+                [{"text": "🔙 رجوع"}],
+            ], "resize_keyboard": True})
     if text == "✏ تغيير الاسم":
         PENDING[ev.sender_id] = {"action": "src_text"}
-        return await _reply(ev, "<p>أرسل الاسم.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل الاسم.</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "🔗 تغيير الرابط":
         PENDING[ev.sender_id] = {"action": "src_url"}
-        return await _reply(ev, "<p>أرسل الرابط.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل الرابط.</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "🎨 تغيير اللون":
-        return await _reply(ev, "<p>اختر اللون:</p>", {"keyboard": [[{"text": "🔵 أزرق"}, {"text": "🟢 أخضر"}], [{"text": "🔴 أحمر"}, {"text": "⚪ شفاف"}], [{"text": "🔙 رجوع"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>اختر اللون:</p>", {"keyboard": [
+            [{"text": "🔵 أزرق"}, {"text": "🟢 أخضر"}],
+            [{"text": "🔴 أحمر"}, {"text": "⚪ شفاف"}],
+            [{"text": "🔙 رجوع"}],
+        ], "resize_keyboard": True})
     if text in ("🔵 أزرق", "🟢 أخضر", "🔴 أحمر", "⚪ شفاف"):
-        m = {"🔵 أزرق": "primary", "🟢 أخضر": "success", "🔴 أحمر": "danger", "⚪ شفاف": "link"}
+        m = {"🔵 أزرق": "primary", "🟢 أخضر": "success",
+             "🔴 أحمر": "danger", "⚪ شفاف": "link"}
         DATA["source_button"]["style"] = m[text]
         mark_dirty()
-        return await _reply(ev, "<p>تم التغيير</p>", kb_settings())
+        return await _reply(ev, "<p>تم</p>", kb_settings())
     if text == "🖼 صورة افتراضية":
         PENDING[ev.sender_id] = {"action": "set_image"}
-        return await _reply(ev, "<p>أرسل صورة (سيتم استخدامها للأخبار التي لا تحتوي صورة). أرسل '-' للإلغاء.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل صورة أو '-' للإلغاء.</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "🌐 الترجمة":
         DATA["translate"]["enabled"] = not DATA["translate"].get("enabled")
         mark_dirty()
-        return await _reply(ev, f"<p>الترجمة: {'مفعّلة' if DATA['translate']['enabled'] else 'متوقفة'}</p>", kb_settings())
+        return await _reply(ev,
+            f"<p>الترجمة: {'مفعّلة' if DATA['translate']['enabled'] else 'متوقفة'}</p>",
+            kb_settings())
     if text == "📢 قنوات البث":
         extra = ", ".join(DATA["broadcast"].get("extra_channels", []))
         return await _reply(ev,
             "<h2>📢 قنوات البث</h2>"
-            f"<p>القنوات الإضافية: {pyhtml.escape(extra) or '—'}</p>"
-            f"<p>الاحتياطية: {pyhtml.escape(DATA['broadcast'].get('fallback_channel') or '—')}</p>",
+            f"<p>إضافية: {pyhtml.escape(extra) or '—'}</p>"
+            f"<p>احتياطية: {pyhtml.escape(DATA['broadcast'].get('fallback_channel') or '—')}</p>",
             {"keyboard": [
                 [{"text": "➕ إضافة قناة إضافية"}, {"text": "➕ قناة احتياطية"}],
                 [{"text": "🗑 حذف كل القنوات"}],
@@ -1346,10 +1307,12 @@ async def button_handler(ev):
             ], "resize_keyboard": True})
     if text == "➕ إضافة قناة إضافية":
         PENDING[ev.sender_id] = {"action": "add_extra"}
-        return await _reply(ev, "<p>أرسل @user القناة الإضافية.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل @user القناة.</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "➕ قناة احتياطية":
         PENDING[ev.sender_id] = {"action": "set_fallback"}
-        return await _reply(ev, "<p>أرسل @user القناة الاحتياطية.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل @user القناة.</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if text == "🗑 حذف كل القنوات":
         DATA["broadcast"]["extra_channels"] = []
         DATA["broadcast"]["fallback_channel"] = ""
@@ -1362,9 +1325,6 @@ async def button_handler(ev):
     await _reply(ev, "<p>اختر من الأزرار.</p>", kb_menu())
 
 
-# ============================================================
-# معالج الإدخالات
-# ============================================================
 async def _handle_pending(ev, st, text):
     action = st["action"]
     PENDING.pop(ev.sender_id, None)
@@ -1376,7 +1336,6 @@ async def _handle_pending(ev, st, text):
         except Exception as e:
             msg = f"❌ {pyhtml.escape(str(e)[:120])}"
         return await _reply(ev, f"<p>{msg}</p>", kb_sources())
-
     if action == "del_source":
         keys = list(DATA["sources"])
         target = None
@@ -1395,52 +1354,53 @@ async def _handle_pending(ev, st, text):
             mark_dirty()
             return await _reply(ev, f"<p>حُذف: {pyhtml.escape(v['title'])}</p>", kb_sources())
         return await _reply(ev, "<p>لم أجد المصدر.</p>", kb_sources())
-
     if action == "bl_word":
         PENDING[ev.sender_id] = {"action": "bl_repl", "word": text.strip()}
-        return await _reply(ev, f"<p>أرسل الرد البديل لكلمة <b>{pyhtml.escape(text)}</b> أو '-' للحذف فقط.</p>",
-                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev,
+            f"<p>أرسل الرد البديل لكلمة <b>{pyhtml.escape(text)}</b> أو '-' للحذف فقط.</p>",
+            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if action == "bl_repl":
         repl = "" if text.strip() == "-" else text.strip()
         DATA["blacklist"].append({"word": st["word"], "replacement": repl})
         mark_dirty()
-        return await _reply(ev, "<p>✅ تمت الإضافة</p>", kb_content())
-
+        return await _reply(ev, "<p>✅</p>", kb_content())
     if action == "rep_from":
         PENDING[ev.sender_id] = {"action": "rep_to", "from": text.strip()}
-        return await _reply(ev, "<p>أرسل البديل.</p>", {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>أرسل البديل.</p>",
+                            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True})
     if action == "rep_to":
         DATA["replacements"].append({"from": st["from"], "to": text.strip()})
         mark_dirty()
-        return await _reply(ev, "<p>✅ تمت الإضافة</p>", kb_content())
-
+        return await _reply(ev, "<p>✅</p>", kb_content())
     if action == "color_word":
         PENDING[ev.sender_id] = {"action": "color_pick", "word": text.strip()}
-        return await _reply(ev, "<p>اختر اللون:</p>",
-                            {"keyboard": [[{"text": "🟡 أصفر"}, {"text": "🟢 أخضر"}], [{"text": "🔵 أزرق"}, {"text": "🔴 أحمر"}], [{"text": "إلغاء"}]], "resize_keyboard": True})
+        return await _reply(ev, "<p>اختر اللون:</p>", {"keyboard": [
+            [{"text": "🟡 أصفر"}, {"text": "🟢 أخضر"}],
+            [{"text": "🔵 أزرق"}, {"text": "🔴 أحمر"}],
+            [{"text": "إلغاء"}],
+        ], "resize_keyboard": True})
     if action == "color_pick":
-        colors = {"🟡 أصفر": "#FFFF00", "🟢 أخضر": "#90EE90", "🔵 أزرق": "#ADD8E6", "🔴 أحمر": "#FFB6C1"}
-        color = colors.get(text, "#FFFF00")
-        DATA["keywords_color"].append({"word": st["word"], "color": color})
+        colors = {"🟡 أصفر": "#FFFF00", "🟢 أخضر": "#90EE90",
+                  "🔵 أزرق": "#ADD8E6", "🔴 أحمر": "#FFB6C1"}
+        DATA["keywords_color"].append({"word": st["word"], "color": colors.get(text, "#FFFF00")})
         mark_dirty()
-        return await _reply(ev, "<p>✅ تمت الإضافة</p>", kb_content())
-
+        return await _reply(ev, "<p>✅</p>", kb_content())
     if action == "set_prefix":
         DATA["prefix"] = "" if text.strip() == "-" else text
         mark_dirty()
-        return await _reply(ev, "<p>✅ تم</p>", kb_settings())
+        return await _reply(ev, "<p>✅</p>", kb_settings())
     if action == "set_suffix":
         DATA["suffix"] = "" if text.strip() == "-" else text
         mark_dirty()
-        return await _reply(ev, "<p>✅ تم</p>", kb_settings())
+        return await _reply(ev, "<p>✅</p>", kb_settings())
     if action == "set_time_format":
         DATA["time_format"] = "" if text.strip() == "-" else text
         mark_dirty()
-        return await _reply(ev, "<p>✅ تم</p>", kb_settings())
+        return await _reply(ev, "<p>✅</p>", kb_settings())
     if action == "src_text":
         DATA["source_button"]["text"] = strip_emoji(text)[:64] or "المصدر"
         mark_dirty()
-        return await _reply(ev, "<p>✅ تم</p>", kb_settings())
+        return await _reply(ev, "<p>✅</p>", kb_settings())
     if action == "src_url":
         url = text.strip()
         if re.fullmatch(r"@?[A-Za-z0-9_]{4,}", url):
@@ -1448,27 +1408,22 @@ async def _handle_pending(ev, st, text):
         if url.startswith(("http://", "https://", "tg://")):
             DATA["source_button"]["url"] = url
             mark_dirty()
-        return await _reply(ev, "<p>✅ تم</p>", kb_settings())
+        return await _reply(ev, "<p>✅</p>", kb_settings())
     if action == "set_image":
         DATA["default_image"] = "" if text.strip() == "-" else text.strip()
         mark_dirty()
-        return await _reply(ev, "<p>✅ تم</p>", kb_settings())
+        return await _reply(ev, "<p>✅</p>", kb_settings())
     if action == "add_extra":
-        ch = text.strip().lstrip("@")
-        DATA["broadcast"]["extra_channels"].append(ch)
+        DATA["broadcast"]["extra_channels"].append(text.strip().lstrip("@"))
         mark_dirty()
-        return await _reply(ev, "<p>✅ أُضيفت</p>", kb_settings())
+        return await _reply(ev, "<p>✅</p>", kb_settings())
     if action == "set_fallback":
         DATA["broadcast"]["fallback_channel"] = text.strip().lstrip("@")
         mark_dirty()
-        return await _reply(ev, "<p>✅ تم</p>", kb_settings())
-
+        return await _reply(ev, "<p>✅</p>", kb_settings())
     return await show_main(ev)
 
 
-# ============================================================
-# استقبال الصورة الافتراضية
-# ============================================================
 async def image_handler(ev):
     if ev.sender_id not in ADMIN_IDS:
         return
@@ -1487,12 +1442,9 @@ async def image_handler(ev):
             PENDING.pop(ev.sender_id, None)
             await _reply(ev, "<p>✅ تم حفظ الصورة الافتراضية</p>", kb_settings())
     except Exception as e:
-        await _reply(ev, f"<p>❌ فشل: {pyhtml.escape(str(e))}</p>", kb_settings())
+        await _reply(ev, f"<p>❌ {pyhtml.escape(str(e))}</p>", kb_settings())
 
 
-# ============================================================
-# خادم Ping
-# ============================================================
 async def start_ping_server():
     async def alive(_):
         return web.Response(text="Bot is alive!")
@@ -1504,9 +1456,6 @@ async def start_ping_server():
     log.info(f"Ping server :{PORT}")
 
 
-# ============================================================
-# التشغيل
-# ============================================================
 def make_client(session):
     return TelegramClient(
         session, API_ID, API_HASH,
@@ -1532,8 +1481,11 @@ async def main():
     LOCK = asyncio.Lock()
 
     if not (API_ID and API_HASH and SESSION_STRING):
-        log.error("API_ID / API_HASH / SESSION_STRING ناقصة.")
+        log.error("❌ API_ID / API_HASH / SESSION_STRING ناقصة.")
         return
+
+    if not ADMIN_IDS:
+        log.warning("⚠️ ADMIN_IDS فارغة — بوت التحكم لن يعمل. اضبط ADMIN_IDS في متغيرات البيئة.")
 
     DATA = load_local()
     remote = await gist_load()
@@ -1553,14 +1505,25 @@ async def main():
 
     try:
         TARGET_ENT = await client.get_entity(TARGET)
+        log.info(f"✅ القناة الهدف: {TARGET}")
     except Exception as e:
-        log.error(f"لا يمكن الوصول إلى @{TARGET}: {e}")
+        log.error(f"❌ لا يمكن الوصول إلى @{TARGET}: {e}")
         return
+
+    # ✅ فحص صلاحية النشر
+    try:
+        p = await client.get_permissions(TARGET_ENT)
+        if p.is_creator or (p.is_admin and p.post_messages):
+            log.info(f"✅ الحساب يملك صلاحية النشر في @{TARGET}")
+        else:
+            log.error(f"❌ الحساب لا يملك صلاحية النشر في @{TARGET}! أضفه كأدمن.")
+    except Exception as e:
+        log.warning(f"تعذّر فحص الصلاحيات: {e}")
 
     client.add_event_handler(on_new, events.NewMessage())
     client.add_event_handler(on_album, events.Album())
 
-    if BOT_TOKEN:
+    if BOT_TOKEN and ADMIN_IDS:
         try:
             bot = make_client(StringSession())
             await bot.start(bot_token=BOT_TOKEN)
@@ -1573,7 +1536,7 @@ async def main():
                 events.NewMessage(from_users=list(ADMIN_IDS),
                                   func=lambda e: e.is_private and e.photo is not None),
             )
-            log.info("✅ بوت التحكم يعمل")
+            log.info(f"✅ بوت التحكم يعمل (ADMIN_IDS={ADMIN_IDS})")
         except Exception as e:
             log.error(f"بوت التحكم فشل: {e}")
 
@@ -1581,6 +1544,7 @@ async def main():
     asyncio.create_task(poller())
 
     log.info(f"🚀 يعمل — المصادر: {len(DATA['sources'])} → @{TARGET}")
+    log.info(f"⏱️ الفحص كل {POLL_SECONDS}ث — نافذة النشر: {POLL_MIN_AGE}ث إلى {MAX_AGE_MIN}د")
     await client.run_until_disconnected()
 
 
