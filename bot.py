@@ -1,22 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-بوت نشر الأخبار الاحترافي - الإصدار 13
+بوت نشر الأخبار الاحترافي - الإصدار 14
 =========================================
 المتطلبات:   pip install "telethon>=1.37" aiohttp cryptg
 المتغيرات:   API_ID, API_HASH, SESSION_STRING, TARGET_CHANNEL, BOT_TOKEN, ADMIN_IDS
 اختيارية:    GIST_ID, GITHUB_TOKEN, PORT, TZ_NAME, POLL_MIN_AGE, POST_DELAY, MAX_MEDIA_MB
 
-الجديد في 13:
-  • لا حدود على العمر ولا على عدد النشر — كل خبر جديد يُنشر فوراً في قناتك.
-  • فحص ديناميكي حسب نشاط كل مصدر (5-60 ثانية) لتقليل FloodWait.
-  • baseline يُحدَّث دائماً → صفر أخبار مفقودة، صفر أخبار قديمة.
-  • لا فلتر وقت — يعمل 24/7.
-  • /add عبر يوزر أو إعادة توجيه رسالة.
-  • منشن @Journalist_Gazan كرابط احترافي أسفل كل رسالة (بدون أزرار).
-  • ترجمة تلقائية: العربي أعلى والإنجليزي أسفل بنفس الرسالة.
-  • إخفاء روابط المصادر واليوزرات غير قناتك.
-  • «🔴 عاجل الآن» أعلى كل خبر.
-  • توقيت 12 ساعة، وحذف القالب الشفاف.
+الجديد في 14:
+  • 13: تنظيف تلقائي يومي للبيانات (seen/recent/history).
+  • 14: قالب "breaking" — عنوان ضخم + فاصل أحمر.
+  • 17: عدّاد "أخبار اليوم" في لوحة التحكم.
+  • 20: إشعار للأدمن عند إضافة مصدر جديد.
+  • 24: كتم مصدر مؤقتاً (ساعة/6 ساعات/يوم) دون حذفه.
+  • كل ميزات 13: لا حدود، فحص ديناميكي، 24/7، /add، توقيع الصحفي الغزاوي،
+    ترجمة تلقائية، إخفاء روابط المصادر، عاجل الآن، توقيت 12 ساعة.
 """
 
 import os
@@ -71,7 +68,6 @@ DEDUP_TTL = 24 * 3600
 CAPTION_LIMIT = 1024
 TEXT_LIMIT = 4096
 
-# سرعات الفحص الديناميكي
 SPEED_FAST, SPEED_NORMAL, SPEED_SLOW, SPEED_IDLE = 5, 10, 20, 60
 
 DATA_FILE = Path("data.json")
@@ -144,8 +140,7 @@ RT = {"user_can_post": False, "bot_can_post": False, "last_poll": 0.0, "last_err
 
 SIGNATURE = (
     '\n\n━━━━━━━━━━━━━━━━\n'
-    '📰 <a href="https://t.me/Journalist_Gazan"><b>الصحفي الغزاوي</b></a>\n'
-    '🔗 <a href="https://t.me/Journalist_Gazan">t.me/Journalist_Gazan</a>'
+    '📰 <a href="https://t.me/Journalist_Gazan"><b>الصحفي الغزاوي</b></a>'
 )
 URGENT = "🔴 عاجل الآن\n\n"
 MY_USER = TARGET.lower()
@@ -194,6 +189,7 @@ def normalize_data(d: dict) -> dict:
     d["blacklist"] = bl
     for v in d.get("sources", {}).values():
         v.setdefault("enabled", True)
+        v.setdefault("snooze_until", 0)
     if d.get("template") not in TEMPLATES:
         d["template"] = "classic"
     if "filters" in d and "time" in d["filters"]:
@@ -262,6 +258,24 @@ async def saver_loop():
         await asyncio.sleep(10)
         if DIRTY:
             await flush()
+
+
+# ============================================================
+# ✅ 13) تنظيف تلقائي كل 24 ساعة
+# ============================================================
+async def cleanup_loop():
+    while True:
+        await asyncio.sleep(86400)
+        try:
+            for k in list(DATA["seen"]):
+                DATA["seen"][k] = DATA["seen"][k][-200:]
+            now = time.time()
+            DATA["recent"] = {k: v for k, v in DATA["recent"].items() if now - v < DEDUP_TTL}
+            DATA["stats"]["history"] = DATA["stats"]["history"][-200:]
+            mark_dirty()
+            log.info("🧹 تنظيف يومي مكتمل")
+        except Exception as e:
+            log.warning(f"cleanup: {e}")
 
 
 # ============================================================
@@ -392,10 +406,12 @@ def apply_keywords(h: str) -> str:
     return h
 
 
+# ✅ 14) قالب breaking
 TEMPLATES = {
     "classic":  "عنوان عريض ثم النص",
     "headline": "عنوان عريض + النص داخل اقتباس",
     "modern":   "كل الخبر داخل اقتباس",
+    "breaking": "عاجل: عنوان ضخم + فاصل",
 }
 
 
@@ -403,6 +419,12 @@ def apply_template(h: str) -> str:
     tpl = DATA.get("template", "classic")
     if not h:
         return h
+    if tpl == "breaking":
+        first, _, rest = h.partition("\n")
+        rest = rest.strip()
+        if rest:
+            return f"🔴 <b><u>{first}</u></b>\n\n{rest}"
+        return f"🔴 <b><u>{h}</u></b>"
     if tpl == "modern":
         body = f"<blockquote>{h}</blockquote>"
     else:
@@ -529,7 +551,7 @@ def remember(sig: str):
 
 
 # ============================================================
-# الإرسال (بدون أزرار)
+# الإرسال
 # ============================================================
 def build_button():
     return None
@@ -705,10 +727,25 @@ def is_media(m) -> bool:
     return isinstance(m.media, (types.MessageMediaPhoto, types.MessageMediaDocument))
 
 
-def skip(key: str, why: str):
+async def skip(key: str, why: str, preview: str = ""):
     DATA["stats"]["skipped"] += 1
     pstat(key)["skipped"] += 1
-    log.info(f"⏭ تخطي ({why}) من {key}")
+    title = DATA["sources"].get(key, {}).get("title", key)
+    log.info(f"⏭ تخطي ({why}) من {title}")
+    if bot and ADMIN_IDS:
+        prev = (preview or "").strip()
+        if len(prev) > 300:
+            prev = prev[:300] + "…"
+        text = (f"⏭ <b>تخطي نشر</b>\n\n"
+                f"📡 المصدر: <b>{esc(title)}</b>\n"
+                f"🚫 السبب: <b>{esc(why)}</b>\n")
+        if prev:
+            text += f"\n📝 المعاينة:\n<blockquote>{esc(prev)}</blockquote>"
+        for admin in ADMIN_IDS:
+            try:
+                await bot.send_message(admin, text, parse_mode="html")
+            except Exception:
+                pass
 
 
 async def publish(key, msgs):
@@ -716,10 +753,11 @@ async def publish(key, msgs):
 
     text_msg = next((m for m in msgs if m.raw_text), None)
     raw = text_msg.raw_text if text_msg else ""
+    preview = (raw or "").strip()
 
     hit = match_blacklist(raw)
     if hit:
-        skip(key, "كلمة محظورة")
+        await skip(key, f"كلمة محظورة: {hit['word']}", preview)
         await notify("blocked", f"⛔ خبر محظور من <b>{esc(title)}</b>\nبسبب: <code>{esc(hit['word'])}</code>")
         repl = (hit.get("replacement") or "").strip()
         if repl:
@@ -727,21 +765,27 @@ async def publish(key, msgs):
         return
 
     if not passes_lang_filter(raw):
-        return skip(key, "فلتر اللغة")
+        lang = detect_lang(raw)
+        await skip(key, f"فلتر اللغة (لغة الخبر: {lang})", preview)
+        return
 
     media_msgs = [m for m in msgs if is_media(m)]
     if not passes_media_filter(bool(media_msgs)):
-        return skip(key, "فلتر الوسائط")
+        mode = "مع وسائط فقط" if DATA["filters"]["media"].get("mode") == "with" else "بدون وسائط"
+        await skip(key, f"فلتر الوسائط ({mode})", preview)
+        return
 
     html_text, core = ("", "")
     if text_msg:
         html_text, core = await build_html(text_msg)
     if not html_text and not media_msgs:
-        return skip(key, "نص فارغ بعد التنظيف")
+        await skip(key, "نص فارغ بعد التنظيف", preview)
+        return
 
     sig = sig_of(core, media_msgs)
     if DATA["dedup"] and sig and is_recent(sig):
-        return skip(key, "مكرر")
+        await skip(key, "مكرر (نُشر خلال 24 ساعة)", preview)
+        return
 
     items = list(media_msgs)
     allow_bot = all((getattr(m.file, "size", 0) or 0) <= MAX_MEDIA_BYTES for m in media_msgs)
@@ -851,7 +895,6 @@ def update_speed(key: str, new_count: int):
 async def poller():
     last_conn = True
 
-    # ضبط baseline عند أول تشغيل
     for key, src in list(DATA["sources"].items()):
         if DATA["baseline"].get(key, 0) == 0:
             try:
@@ -886,6 +929,10 @@ async def poller():
             for key, src in list(DATA["sources"].items()):
                 if not src.get("enabled", True):
                     continue
+                # ✅ 24) تجاوز المصدر المكتوم
+                if src.get("snooze_until", 0) and time.time() < src["snooze_until"]:
+                    continue
+
                 a = activity_for(key)
                 elapsed = time.time() - a["last_check"]
                 if elapsed < a["speed"]:
@@ -986,7 +1033,7 @@ async def watchdog():
 
 
 # ============================================================
-# المصادر — /add
+# المصادر
 # ============================================================
 async def resolve_and_join(token: str):
     token = token.strip().strip(",;")
@@ -1009,6 +1056,7 @@ async def resolve_and_join(token: str):
     return ent
 
 
+# ✅ 20) إشعار عند إضافة مصدر
 async def add_source_ent(ent) -> str:
     if not isinstance(ent, (types.Channel, types.Chat)):
         return "❌ هذا ليس قناة/مجموعة"
@@ -1020,8 +1068,22 @@ async def add_source_ent(ent) -> str:
         return f"⚠️ موجودة مسبقاً: {esc(title)}"
     last = await client.get_messages(ent, limit=1)
     DATA["baseline"][key] = last[0].id if last else 0
-    DATA["sources"][key] = {"title": title, "username": getattr(ent, "username", None), "enabled": True}
+    DATA["sources"][key] = {"title": title, "username": getattr(ent, "username", None),
+                            "enabled": True, "snooze_until": 0}
     mark_dirty()
+
+    if bot and ADMIN_IDS:
+        for admin in ADMIN_IDS:
+            try:
+                await bot.send_message(admin,
+                    f"✅ <b>مصدر جديد أُضيف</b>\n\n"
+                    f"📡 <b>{esc(title)}</b>\n"
+                    f"🔗 @{getattr(ent, 'username', '—')}\n"
+                    f"🆔 <code>{key}</code>\n"
+                    f"📊 آخر رسالة: {DATA['baseline'][key]}",
+                    parse_mode="html")
+            except Exception:
+                pass
     return f"✅ أُضيفت: <b>{esc(title)}</b>"
 
 
@@ -1106,15 +1168,19 @@ def publish_label() -> str:
     return f"{pm} ← الآن: {cur}"
 
 
+# ✅ 17) عدّاد اليوم
 def page_main():
     s, srcs = DATA["stats"], DATA["sources"]
     on = sum(1 for v in srcs.values() if v.get("enabled", True))
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    today_count = sum(1 for h in s["history"] if h["ts"].startswith(today))
     t = (f"<b>🏠 لوحة التحكم</b>\n\n"
          f"الحالة: {'🟢 يعمل' if DATA['enabled'] else '⏸ متوقف'}\n"
          f"القناة: @{esc(TARGET)}\n"
          f"المصادر: {on}/{len(srcs)} مفعّلة\n"
          f"طريقة النشر: {publish_label()}\n\n"
-         f"✅ منشور: <b>{s['posted']}</b>   ⏭ متخطى: <b>{s['skipped']}</b>   ❌ أخطاء: <b>{s['errors']}</b>")
+         f"✅ منشور: <b>{s['posted']}</b>   ⏭ متخطى: <b>{s['skipped']}</b>   ❌ أخطاء: <b>{s['errors']}</b>\n"
+         f"📅 اليوم: <b>{today_count}</b> خبر")
     return t, [
         [B("📡 المصادر", "p:src"), B("🚀 نشر آخر خبر", "a:now")],
         [B("⏸ إيقاف" if DATA["enabled"] else "▶ تشغيل", "a:power"), B("📜 السجل", "p:hist")],
@@ -1124,18 +1190,42 @@ def page_main():
     ]
 
 
+# ✅ 24) زر كتم في صفحة المصادر
 def page_src():
     rows, lines = [], []
+    now = time.time()
     for i, (k, v) in enumerate(DATA["sources"].items()):
         en = v.get("enabled", True)
         ps = DATA["stats"]["per_source"].get(k, {})
-        line = f"{i + 1}. {'✅' if en else '⏸'} <b>{esc(v['title'])}</b> — {ps.get('posted', 0)} منشور"
+        a = ACTIVITY.get(k, {"speed": SPEED_NORMAL})
+        snooze = v.get("snooze_until", 0)
+        status = "⏸"
+        if not en:
+            status = "⛔"
+        elif snooze and now < snooze:
+            status = "😴"
+        elif en:
+            status = "✅"
+        line = f"{i+1}. {status} <b>{esc(v['title'][:25])}</b> — {ps.get('posted',0)}✅ / {ps.get('errors',0)}❌"
+        if snooze and now < snooze:
+            remain = int(snooze - now)
+            line += f"\n     😴 مكتوم {remain//60}د"
         if v.get("last_error"):
-            line += f"\n     ⚠ {esc(v['last_error'][:60])}"
+            line += f"\n     ⚠ {esc(v['last_error'][:50])}"
         lines.append(line)
-        rows.append([B(f"{'⏸ إيقاف' if en else '▶ تفعيل'} {i + 1}", f"s:t:{i}"), B(f"🗑 حذف {i + 1}", f"s:d:{i}")])
+        rows.append([B(f"{'⏸' if en else '▶'} {i+1}", f"s:t:{i}"),
+                     B(f"😴 {i+1}", f"s:snooze:{i}"),
+                     B(f"🗑 {i+1}", f"s:d:{i}")])
     rows += [[B("➕ إضافة مصدر", "s:add")], [B("🔙 رجوع", "p:main")]]
     return "<b>📡 المصادر</b>\n\n" + ("\n".join(lines) or "لا توجد مصادر بعد."), rows
+
+
+def page_snooze(i):
+    return f"<b>😴 كتم المصدر {i+1}</b>\n\nاختر المدة:", [
+        [B("⏰ ساعة", f"s:snz:1:{i}"), B("⏰ 6 ساعات", f"s:snz:6:{i}")],
+        [B("⏰ يوم", f"s:snz:24:{i}"), B("🔄 إلغاء الكتم", f"s:snz:0:{i}")],
+        [B("🔙 رجوع", "p:src")],
+    ]
 
 
 def page_tpl():
@@ -1230,7 +1320,9 @@ def page_diag():
     src_lines = []
     for key, src in list(DATA["sources"].items())[:8]:
         a = ACTIVITY.get(key, {"speed": SPEED_NORMAL})
-        src_lines.append(f"   • {esc(src.get('title', key)[:22])}: كل {a['speed']}ث")
+        snooze = src.get("snooze_until", 0)
+        tag = " 😴" if snooze and time.time() < snooze else ""
+        src_lines.append(f"   • {esc(src.get('title', key)[:22])}{tag}: كل {a['speed']}ث")
     lines = ["<b>🩺 التشخيص</b>\n",
              f"الحساب: {esc(r['me'])}{' ⭐' if PREMIUM else ''}",
              f"القناة: {esc(r['target_title'] or TARGET)}",
@@ -1239,7 +1331,7 @@ def page_diag():
              f"طريقة النشر: {publish_label()}",
              f"⏱ آخر فحص: منذ {ago(r['last_poll'])}",
              f"⏳ التشغيل: {ago(r['started'])}",
-             f"🔁 فحص ديناميكي: 5-60 ثانية حسب النشاط",
+             f"🔁 فحص ديناميكي: 5-60 ثانية",
              f"📤 بلا حد أقصى — كل خبر يُنشر",
              f"حفظ سحابي: {'✅' if GIST_ID and GITHUB_TOKEN else '❌'}"]
     if src_lines:
@@ -1386,6 +1478,23 @@ async def route(ev, p):
         keys = list(DATA["sources"])
         if p[1] == "add":
             return await ask(ev, "add_source", "src")
+        # ✅ 24) كتم مؤقت
+        if p[1] == "snooze":
+            return await out(ev, *page_snooze(int(p[2])))
+        if p[1] == "snz":
+            hours = int(p[2])
+            i = int(p[3])
+            if not 0 <= i < len(keys):
+                return await show(ev, "src")
+            key = keys[i]
+            if hours == 0:
+                DATA["sources"][key]["snooze_until"] = 0
+                msg = "🔄 أُلغي الكتم"
+            else:
+                DATA["sources"][key]["snooze_until"] = time.time() + hours * 3600
+                msg = f"😴 كُتم {hours} ساعة"
+            mark_dirty()
+            return await show(ev, "src", msg)
         i = int(p[2])
         if not 0 <= i < len(keys):
             return await show(ev, "src")
@@ -1596,6 +1705,7 @@ async def main():
         log.error(f"❌ لا توجد صلاحية نشر في {TARGET}!")
 
     asyncio.create_task(saver_loop())
+    asyncio.create_task(cleanup_loop())
     asyncio.create_task(poller())
     asyncio.create_task(watchdog())
 
