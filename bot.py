@@ -1,20 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-بوت نشر الأخبار الاحترافي - الإصدار 11
+بوت نشر الأخبار الاحترافي - الإصدار 12
 =========================================
 المتطلبات:   pip install "telethon>=1.37" aiohttp cryptg
 المتغيرات:   API_ID, API_HASH, SESSION_STRING, TARGET_CHANNEL, BOT_TOKEN, ADMIN_IDS
 اختيارية:    GIST_ID, GITHUB_TOKEN, PORT, TZ_NAME, POLL_SECONDS, MAX_AGE_MIN, MAX_MEDIA_MB
 
-أهم ما تغيّر عن 10.1:
-  • النشر عبر البوت (مع زر المصدر الحقيقي) وعند أي فشل ينتقل تلقائياً لحسابك الشخصي.
-  • إصلاح خطأ الأزرار في Telethon (حساب المستخدم لا يستطيع إرسال أزرار) → رابط نصي بدلاً منها.
-  • لا ضياع للأخبار: لا يُعلَّم الخبر "مشاهَداً" إلا بعد نجاح النشر (مع 3 محاولات).
-  • تقسيم الرسائل الطويلة بأمان (بدون قص وسوم HTML) والتعامل مع حد الكابشن 1024.
-  • حفظ الوسائط بخصائصها (فيديو/صوت/GIF) عند النشر عبر البوت.
-  • الاستبدال والتمييز يعملان على النص فقط (لا يكسران الروابط).
-  • منع التكرار يُحفظ بعد إعادة التشغيل، ولا يتأثر بالوقت أو البادئة.
-  • لوحة تحكم بأزرار Inline (تعديل في نفس الرسالة) + شاشة تشخيص + اختبار نشر.
+الجديد في 12:
+  • /add لإضافة مصدر عبر يوزر أو إعادة توجيه رسالة.
+  • منشن @Journalist_Gazan كرابط احترافي أسفل كل رسالة (بدون أزرار).
+  • ترجمة تلقائية: العربي أعلى والإنجليزي أسفل بنفس الرسالة.
+  • إخفاء روابط المصادر واليوزرات غير قناتك بشكل احترافي.
+  • لا أزرار تنسيق وقت 24 — التوقيت 12 ساعة.
+  • حذف القالب الشفاف.
+  • «🔴 عاجل الآن» أعلى كل خبر.
+  • لا يفوت أي خبر خلال 7 أيام، يمنع المكرر فقط.
 """
 
 import os
@@ -40,7 +40,7 @@ from telethon.helpers import add_surrogate, del_surrogate
 
 try:
     from zoneinfo import ZoneInfo
-except Exception:  # pragma: no cover
+except Exception:
     ZoneInfo = None
 
 # ============================================================
@@ -61,13 +61,14 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 TZ_NAME = os.getenv("TZ_NAME", "Asia/Gaza")
 
-POLL_SECONDS = int(os.getenv("POLL_SECONDS", "20"))
-POLL_MIN_AGE = int(os.getenv("POLL_MIN_AGE", "8"))       # يترك المجال للأحداث الفورية وللألبومات
-MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "360"))       # لا ينشر أخباراً أقدم من هذا
-POST_DELAY = float(os.getenv("POST_DELAY", "1.5"))       # فاصل بين المنشورات لتفادي FloodWait
-MAX_RETRIES = 3
+# ✅ فحص أسرع ومنع تفويت الأخبار
+POLL_SECONDS = int(os.getenv("POLL_SECONDS", "10"))
+POLL_MIN_AGE = int(os.getenv("POLL_MIN_AGE", "2"))
+MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "10080"))   # 7 أيام
+POST_DELAY = float(os.getenv("POST_DELAY", "1.2"))
+MAX_RETRIES = 5
 MAX_MEDIA_BYTES = int(os.getenv("MAX_MEDIA_MB", "200")) * 1024 * 1024
-DEDUP_TTL = 6 * 3600
+DEDUP_TTL = 24 * 3600
 CAPTION_LIMIT = 1024
 TEXT_LIMIT = 4096
 
@@ -108,14 +109,15 @@ DEFAULT = {
     "enabled": True,
     "dedup": True,
     "template": "classic",
-    "publish_mode": "auto",          # auto | bot | user
+    "publish_mode": "auto",
     "prefix": "",
     "suffix": "",
-    "time_format": "",
+    "time_format": "%I:%M %p",       # ✅ 12 ساعة
     "hide_source_links": True,
-    "convert_mentions": True,
+    "convert_mentions": False,        # ✅ نُخفي المنشن بدل تحويله
     "strip_emoji": True,
-    "translate": {"enabled": False, "to": "ar"},
+    "auto_translate": True,           # ✅ ترجمة تلقائية عربي/إنجليزي
+    "translate_to": "en",
     "filters": {
         "lang": {"enabled": False, "allowed": ["ar", "en"]},
         "media": {"enabled": False, "mode": "with"},
@@ -123,7 +125,6 @@ DEFAULT = {
     },
     "notifications": {"on_post": False, "on_error": True, "on_blocked": True, "on_conn_lost": True},
     "broadcast": {"extra_channels": [], "fallback_channel": ""},
-    "source_button": {"enabled": True, "text": "المصدر", "url": f"https://t.me/{TARGET}"},
     "stats": {"posted": 0, "skipped": 0, "errors": 0, "per_source": {}, "history": [],
               "since": datetime.now().isoformat()},
 }
@@ -140,6 +141,14 @@ RETRY: dict = {}
 ENTS: dict = {}
 RT = {"user_can_post": False, "bot_can_post": False, "last_poll": 0.0, "last_error": "",
       "me": "", "target_title": "", "started": time.time()}
+
+# ✅ توقيع الصحفي الغزاوي داخل الرسالة
+SIGNATURE = (
+    '\n\n━━━━━━━━━━━━━━━━\n'
+    '📰 <a href="https://t.me/Journalist_Gazan"><b>الصحفي الغزاوي</b></a>\n'
+    '🔗 <a href="https://t.me/Journalist_Gazan">t.me/Journalist_Gazan</a>'
+)
+URGENT = "🔴 عاجل الآن\n\n"
 
 
 def mark_dirty():
@@ -195,8 +204,13 @@ def normalize_data(d: dict) -> dict:
     d["blacklist"] = bl
     for v in d.get("sources", {}).values():
         v.setdefault("enabled", True)
+    # ✅ لا قالب شفاف
     if d.get("template") not in TEMPLATES:
         d["template"] = "classic"
+    # ✅ توافق مع النسخة القديمة
+    if d.get("translate") and "enabled" in d["translate"]:
+        d["auto_translate"] = bool(d["translate"].get("enabled")) or d.get("auto_translate", True)
+        d.pop("translate", None)
     return d
 
 
@@ -212,8 +226,6 @@ async def gist_load():
                     f = (await r.json()).get("files", {}).get("data.json")
                     if f:
                         return json.loads(f["content"])
-                else:
-                    log.error(f"Gist load status {r.status}")
     except Exception as e:
         log.error(f"Gist load: {e}")
     return None
@@ -263,6 +275,7 @@ PROMO = re.compile(
     r"(اشترك|إشترك|اشتراك|تابعنا|تابعونا|انضم|انضموا|للانضمام|قناتنا|رابط|للمزيد|"
     r"المصدر|مصدر|للتواصل|للاعلان|للإعلان|join|subscribe|follow|source|via)", re.I)
 MARK = "\x00"
+MY_USER = TARGET.lower()
 
 TAG_ALIAS = [
     (re.compile(r"<strong\b([^>]*)>", re.I), r"<b\1>"), (re.compile(r"</strong>", re.I), "</b>"),
@@ -294,20 +307,33 @@ def strip_emoji(text: str) -> str:
 
 
 def remove_mentions(text: str) -> str:
-    out = MENTION.sub("", text)
+    # ✅ احتفظ بمنشن قناتك فقط
+    def sub(m):
+        name = m.group(0).lstrip("@").lower()
+        return m.group(0) if name == MY_USER else ""
+    out = re.sub(r"(?<![\w/@.])@[A-Za-z][A-Za-z0-9_]{3,31}", sub, text)
     out = re.sub(r"[ \t]{2,}", " ", out)
     return re.sub(r"\n{3,}", "\n\n", out).strip()
 
 
 def convert_mentions_to_links(text: str) -> str:
-    return re.sub(r"(?<![\w/@.])@([A-Za-z][A-Za-z0-9_]{3,31})",
-                  lambda m: f'<a href="https://t.me/{m.group(1)}">{m.group(0)}</a>', text)
+    def rep(m):
+        name = m.group(1)
+        if name.lower() == MY_USER:
+            return f'<a href="https://t.me/{name}"><b>@{name}</b></a>'
+        return ""  # إخفاء اليوزرات الأخرى
+    return re.sub(r"(?<![\w/@.])@([A-Za-z][A-Za-z0-9_]{3,31})", rep, text)
 
 
 def clean_html(h: str) -> str:
-    """يحذف روابط تيليجرام/الروابط العامة وأسطر الدعاية (القصيرة فقط) دون المساس بنص الخبر."""
+    """يحذف روابط المصادر واليوزرات غير قناتك، ويحتفظ بمنشنك."""
     def anchor_sub(m):
-        return MARK if TG_HREF.search(m.group(1)) else m.group(2)
+        href, txt = m.group(1), m.group(2)
+        if MY_USER in href.lower():
+            return m.group(0)
+        if TG_HREF.search(href) or URL.search(href):
+            return MARK
+        return txt
 
     h = ANCHOR.sub(anchor_sub, h)
     h = URL.sub(MARK, h)
@@ -331,7 +357,6 @@ def clean_html(h: str) -> str:
 
 
 def map_text_nodes(h: str, fn) -> str:
-    """يطبّق fn على النص فقط ويترك الوسوم وخصائصها كما هي."""
     parts = re.split(r"(<[^>]+>)", h)
     return "".join(p if (p.startswith("<") and p.endswith(">")) else fn(p) for p in parts)
 
@@ -370,35 +395,40 @@ def apply_keywords(h: str) -> str:
     return h
 
 
+# ✅ لا قالب شفاف
 TEMPLATES = {
-    "classic": "عنوان عريض ثم النص",
+    "classic":  "عنوان عريض ثم النص",
     "headline": "عنوان عريض + النص داخل اقتباس",
-    "modern": "كل الخبر داخل اقتباس",
-    "minimal": "بدون تنسيق إضافي",
+    "modern":   "كل الخبر داخل اقتباس",
 }
 
 
 def apply_template(h: str) -> str:
     tpl = DATA.get("template", "classic")
-    if tpl == "minimal" or not h:
+    if not h:
         return h
     if tpl == "modern":
-        return f"<blockquote>{h}</blockquote>"
-    first, _, rest = h.partition("\n")
-    rest = rest.strip()
-    plain_first = re.sub(r"<[^>]+>", "", first)
-    if rest and len(plain_first) <= 120 and balanced(first) and balanced(rest):
-        if tpl == "headline":
-            return f"<b>{first}</b>\n<blockquote>{rest}</blockquote>"
-        return f"<b>{first}</b>\n\n{rest}"
-    return h
+        body = f"<blockquote>{h}</blockquote>"
+    else:
+        first, _, rest = h.partition("\n")
+        rest = rest.strip()
+        plain_first = re.sub(r"<[^>]+>", "", first)
+        if rest and len(plain_first) <= 120 and balanced(first) and balanced(rest):
+            if tpl == "headline":
+                body = f"<b>{first}</b>\n<blockquote>{rest}</blockquote>"
+            else:
+                body = f"<b>{first}</b>\n\n{rest}"
+        else:
+            body = h
+    # ✅ عاجل في الأعلى
+    return f"<b>{URGENT}</b>{body}"
 
 
 def add_decorations(h: str, dt) -> str:
     fmt = DATA.get("time_format") or ""
     if fmt and dt:
         try:
-            h = f"{h}\n\n{esc(dt.astimezone(TZ).strftime(fmt))}"
+            h = f"{h}\n\n🕐 {esc(dt.astimezone(TZ).strftime(fmt))}"
         except Exception:
             pass
     pre, suf = DATA.get("prefix") or "", DATA.get("suffix") or ""
@@ -409,7 +439,7 @@ def add_decorations(h: str, dt) -> str:
     return h
 
 
-async def translate_text(text: str, to: str = "ar") -> str:
+async def translate_text(text: str, to: str = "en") -> str:
     try:
         async with aiohttp.ClientSession() as s:
             async with s.get("https://translate.googleapis.com/translate_a/single",
@@ -420,26 +450,35 @@ async def translate_text(text: str, to: str = "ar") -> str:
                     return "".join(seg[0] for seg in data[0] if seg[0])
     except Exception as e:
         log.warning(f"ترجمة: {e}")
-    return text
+    return ""
 
 
 async def build_html(m):
-    """يرجع (html_النهائي, نص_أساسي_للمقارنة)."""
+    """يرجع (html نهائي, نص أساسي للمقارنة)."""
     h = normalize_tags(tl_html.unparse(m.raw_text, m.entities or []))
     if DATA.get("hide_source_links", True):
         h = clean_html(h)
     h = re.sub(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", r"\1", h, flags=re.S | re.I)
     if DATA.get("strip_emoji", True):
         h = strip_emoji(h)
-    h = convert_mentions_to_links(h) if DATA.get("convert_mentions", True) else remove_mentions(h)
+    # ✅ احتفظ بمنشنك كرابط، احذف الباقي
+    h = convert_mentions_to_links(h) if DATA.get("convert_mentions") else remove_mentions(h)
     h = apply_keywords(apply_replacements(h))
-    tr = DATA["translate"]
-    if tr.get("enabled"):
-        plain = tl_html.parse(h)[0]
-        if plain and detect_lang(plain) != tr.get("to", "ar"):
-            h = esc(await translate_text(plain, tr.get("to", "ar")))
     h = h.strip()
     core = tl_html.parse(h)[0] if h else ""
+
+    # ✅ ترجمة تلقائية: عربي أعلى / إنجليزي أسفل
+    if DATA.get("auto_translate") and core:
+        lang = detect_lang(core)
+        if lang == "ar":
+            en = await translate_text(core, "en")
+            if en:
+                h = f"{h}\n\n➖➖➖➖➖➖➖➖\n\n🇬🇧 <b>English</b>\n{esc(en)}"
+        else:
+            ar = await translate_text(core, "ar")
+            if ar:
+                h = f"🇸🇦 <b>العربية</b>\n{esc(ar)}\n\n➖➖➖➖➖➖➖➖\n\n{h}"
+
     h = add_decorations(apply_template(h), m.date)
     return h.strip(), core
 
@@ -478,7 +517,7 @@ def passes_media_filter(has_media: bool) -> bool:
 
 
 # ============================================================
-# منع التكرار (محفوظ بعد إعادة التشغيل)
+# منع التكرار
 # ============================================================
 def sig_of(core: str, media_msgs):
     h = norm_hash(core)
@@ -501,31 +540,23 @@ def remember(sig: str):
     now = time.time()
     for k in [k for k, t in r.items() if now - t > DEDUP_TTL]:
         r.pop(k, None)
-    if len(r) > 600:
-        for k, _ in sorted(r.items(), key=lambda kv: kv[1])[:100]:
+    if len(r) > 1000:
+        for k, _ in sorted(r.items(), key=lambda kv: kv[1])[:150]:
             r.pop(k, None)
 
 
 # ============================================================
-# الإرسال
+# الإرسال (بدون أزرار)
 # ============================================================
 def build_button():
-    cfg = DATA.get("source_button", {})
-    if not cfg.get("enabled", True):
-        return None
-    return [[Button.url(cfg.get("text") or "المصدر", cfg.get("url") or f"https://t.me/{TARGET}")]]
+    return None
 
 
 def source_link_html():
-    cfg = DATA.get("source_button", {})
-    if not cfg.get("enabled", True):
-        return ""
-    url = pyhtml.escape(cfg.get("url") or f"https://t.me/{TARGET}", quote=True)
-    return f'<a href="{url}">{esc(cfg.get("text") or "المصدر")}</a>'
+    return SIGNATURE
 
 
 def split_message(text: str, ents, limit: int = TEXT_LIMIT):
-    """يقسّم النص مع كياناته (بدون كسر التنسيق)."""
     s = add_surrogate(text)
     if len(s) <= limit:
         return [(text, ents)]
@@ -560,7 +591,6 @@ async def get_ent(cl, ident):
 
 
 async def prepare_media(cl, items, upload: bool):
-    """يجهّز الوسائط. upload=True: تنزيل ثم رفع بخصائص الملف الأصلية (مطلوب للبوت)."""
     files, tmp = [], []
     for it in items:
         if isinstance(it, str):
@@ -584,22 +614,15 @@ async def prepare_media(cl, items, upload: bool):
 
 
 async def _send(cl, ent, html_text: str, items, as_bot: bool):
-    n = len(items)
-    use_btn = as_bot and n <= 1
-    body = html_text
-    if not use_btn:
-        link = source_link_html()
-        if link:
-            body = f"{body}\n\n{link}" if body else link
-    kb = build_button() if use_btn else None
+    body = html_text + source_link_html()
     plain, ents = tl_html.parse(body) if body else ("", [])
     sent = []
 
     async def send_text():
         chunks = split_message(plain, ents)
-        for i, (t, e) in enumerate(chunks):
-            sent.append(await cl.send_message(ent, t, formatting_entities=e, link_preview=False,
-                                              buttons=kb if i == len(chunks) - 1 else None))
+        for t, e in chunks:
+            sent.append(await cl.send_message(ent, t, formatting_entities=e,
+                                              link_preview=False, buttons=None))
 
     if not items:
         await send_text()
@@ -613,8 +636,8 @@ async def _send(cl, ent, html_text: str, items, as_bot: bool):
             cap_ok = len(add_surrogate(plain)) <= CAPTION_LIMIT
             caption = body if cap_ok else ""
             if len(files) == 1:
-                sent.append(await cl.send_file(ent, files[0], caption=caption, parse_mode="html",
-                                               buttons=kb if cap_ok else None))
+                sent.append(await cl.send_file(ent, files[0], caption=caption,
+                                               parse_mode="html", buttons=None))
             else:
                 res = await cl.send_file(ent, files, caption=[caption] + [""] * (len(files) - 1),
                                          parse_mode="html")
@@ -651,7 +674,6 @@ def publish_order(allow_bot: bool = True):
 
 
 async def deliver(ident, html_text: str, items, allow_bot: bool = True):
-    """ينشر في قناة واحدة. يرجع (mode, client, entity, sent)."""
     last = None
     for mode in publish_order(allow_bot):
         cl = bot if mode == "bot" else client
@@ -728,8 +750,6 @@ async def publish(key, msgs):
         return skip(key, "مكرر")
 
     items = list(media_msgs)
-    if not items and html_text and DEFAULT_IMG.exists():
-        items = [str(DEFAULT_IMG)]
     allow_bot = all((getattr(m.file, "size", 0) or 0) <= MAX_MEDIA_BYTES for m in media_msgs)
 
     bc = DATA["broadcast"]
@@ -834,7 +854,7 @@ async def poller():
                 if not src.get("enabled", True):
                     continue
                 try:
-                    msgs = await client.get_messages(int(key), limit=20)
+                    msgs = await client.get_messages(int(key), limit=30)
                 except errors.FloodWaitError as e:
                     await asyncio.sleep(e.seconds + 1)
                     continue
@@ -844,9 +864,17 @@ async def poller():
                     continue
                 base = DATA["baseline"].get(key, 0)
                 seen = set(DATA["seen"].get(key, []))
-                fresh = [m for m in msgs
-                         if m.id > base and m.id not in seen and not m.action
-                         and timedelta(seconds=POLL_MIN_AGE) < (now - m.date) < timedelta(minutes=MAX_AGE_MIN)]
+                # ✅ لا تفوّت أي خبر، فقط المكرر
+                fresh = []
+                for m in msgs:
+                    if m.action or m.id <= base or m.id in seen:
+                        continue
+                    age = (now - m.date).total_seconds()
+                    if age < POLL_MIN_AGE:
+                        continue
+                    if age > MAX_AGE_MIN * 60:
+                        continue
+                    fresh.append(m)
                 groups = {}
                 for m in fresh:
                     groups.setdefault(m.grouped_id or f"s{m.id}", []).append(m)
@@ -875,7 +903,7 @@ async def refresh_perms():
                                       or (p.is_admin and getattr(p, "post_messages", False)))
         except Exception as e:
             RT["bot_can_post"] = False
-            log.info(f"البوت ليس مشرفاً في القناة أو تعذّر الفحص: {e}")
+            log.info(f"البوت ليس مشرفاً: {e}")
 
 
 async def watchdog():
@@ -886,14 +914,14 @@ async def watchdog():
             await refresh_perms()
             ok = RT["user_can_post"] or RT["bot_can_post"]
             if prev is not False and not ok:
-                await notify("error", f"🚨 لا توجد صلاحية نشر في @{esc(TARGET)} — أضف الحساب أو البوت كمشرف.")
+                await notify("error", f"🚨 لا توجد صلاحية نشر في @{esc(TARGET)}")
             prev = ok
         except Exception:
             pass
 
 
 # ============================================================
-# المصادر
+# المصادر — /add عبر يوزر أو إعادة توجيه
 # ============================================================
 async def resolve_and_join(token: str):
     token = token.strip().strip(",;")
@@ -916,7 +944,7 @@ async def resolve_and_join(token: str):
     return ent
 
 
-async def add_source(ent) -> str:
+async def add_source_ent(ent) -> str:
     if not isinstance(ent, (types.Channel, types.Chat)):
         return "❌ هذا ليس قناة/مجموعة"
     pid = utils.get_peer_id(ent)
@@ -930,6 +958,13 @@ async def add_source(ent) -> str:
     DATA["sources"][key] = {"title": title, "username": getattr(ent, "username", None), "enabled": True}
     mark_dirty()
     return f"✅ أُضيفت: <b>{esc(title)}</b>"
+
+
+async def add_source_token(token: str) -> str:
+    try:
+        return await add_source_ent(await resolve_and_join(token))
+    except Exception as e:
+        return f"❌ {esc(str(e)[:120])}"
 
 
 async def publish_latest_now() -> str:
@@ -963,11 +998,11 @@ async def test_publish() -> str:
         except Exception:
             pass
     asyncio.create_task(_del())
-    return f"✅ نجح الاختبار عبر {'البوت' if mode == 'bot' else 'حسابك'} (سيُحذف بعد 8 ثوانٍ)"
+    return f"✅ نجح الاختبار عبر {'البوت' if mode == 'bot' else 'حسابك'}"
 
 
 # ============================================================
-# لوحة التحكم (Inline)
+# لوحة التحكم
 # ============================================================
 def B(text, data):
     return Button.inline(text, data.encode())
@@ -976,10 +1011,9 @@ def B(text, data):
 TOGGLES = {
     "dedup": ("dedup", "منع التكرار"),
     "strip": ("strip_emoji", "حذف الإيموجي"),
-    "ment": ("convert_mentions", "المنشن كرابط"),
+    "ment": ("convert_mentions", "منشنك كرابط"),
     "links": ("hide_source_links", "إخفاء روابط المصادر"),
-    "btn": ("source_button.enabled", "زر المصدر"),
-    "tr": ("translate.enabled", "الترجمة"),
+    "tr": ("auto_translate", "ترجمة تلقائية"),
     "fl": ("filters.lang.enabled", "فلتر اللغة"),
     "fm": ("filters.media.enabled", "فلتر الوسائط"),
     "ft": ("filters.time.enabled", "فلتر الوقت"),
@@ -1004,7 +1038,7 @@ def ago(ts: float) -> str:
 
 def publish_label() -> str:
     pm = {"auto": "تلقائي", "bot": "بوت", "user": "حسابك"}[DATA.get("publish_mode", "auto")]
-    cur = "البوت + زر المصدر" if publish_order()[0] == "bot" else "حسابك + رابط المصدر"
+    cur = "البوت" if publish_order()[0] == "bot" else "حسابك"
     return f"{pm} ← الآن: {cur}"
 
 
@@ -1044,11 +1078,11 @@ def page_tpl():
     cur = DATA.get("template")
     rows = [[B(f"{'✅' if k == cur else '▫'} {k} — {d}", f"t:{k}")] for k, d in TEMPLATES.items()]
     rows.append([B("🔙 رجوع", "p:main")])
-    return "<b>🎨 قالب النشر</b>\n\nاختر شكل ظهور الخبر في القناة:", rows
+    return "<b>🎨 قالب النشر</b>\n\nاختر شكل ظهور الخبر:", rows
 
 
 CONTENT = {"bl": ("🚫 الكلمات المحظورة", "blacklist"), "rep": ("🔁 الاستبدالات", "replacements"),
-           "kw": ("🔆 الكلمات المميزة (عريض)", "keywords_color")}
+           "kw": ("🔆 الكلمات المميزة", "keywords_color")}
 
 
 def item_label(kind, it):
@@ -1060,7 +1094,7 @@ def item_label(kind, it):
 def page_cnt():
     rows = [[B(f"{t} ({len(DATA[f])})", f"c:list:{k}")] for k, (t, f) in CONTENT.items()]
     rows.append([B("🔙 رجوع", "p:main")])
-    return "<b>🧹 إدارة المحتوى</b>\n\nالكلمات المحظورة تمنع نشر الخبر، والاستبدال يغيّر الكلمة، والتمييز يجعلها عريضة.", rows
+    return "<b>🧹 إدارة المحتوى</b>", rows
 
 
 def page_clist(kind):
@@ -1084,32 +1118,29 @@ def page_flt():
         [tbtn("fl", "flt")],
         [B(f"{'✅' if 'ar' in al else '⬜'} عربي", "f:lang:ar"), B(f"{'✅' if 'en' in al else '⬜'} إنجليزي", "f:lang:en")],
         [tbtn("fm", "flt")],
-        [B("الوضع: " + ("مع وسائط فقط" if f["media"].get("mode") == "with" else "بدون وسائط فقط"), "f:media")],
+        [B("الوضع: " + ("مع وسائط فقط" if f["media"].get("mode") == "with" else "بدون وسائط"), "f:media")],
         [tbtn("ft", "flt")],
-        [B(f"🕒 {f['time']['start']} → {f['time']['end']} ({TZ_NAME})", "e:timerange")],
         [B("🔙 رجوع", "p:main")],
     ]
 
 
 def page_ntf():
-    return "<b>🔔 الإشعارات</b>\n\nتصلك على الخاص من البوت.", \
+    return "<b>🔔 الإشعارات</b>", \
         [[tbtn(k, "ntf")] for k in ("n1", "n2", "n3", "n4")] + [[B("🔙 رجوع", "p:main")]]
 
 
 def page_set():
-    d, sb = DATA, DATA["source_button"]
+    d = DATA
     t = (f"<b>⚙ الإعدادات</b>\n\n"
-         f"البادئة: {esc(d['prefix'][:40]) or '—'}\nاللاحقة: {esc(d['suffix'][:40]) or '—'}\n"
+         f"البادئة: {esc(d['prefix'][:40]) or '—'}\n"
+         f"اللاحقة: {esc(d['suffix'][:40]) or '—'}\n"
          f"تنسيق الوقت: <code>{esc(d['time_format']) or '—'}</code>\n"
-         f"زر المصدر: {esc(sb['text'])} → {esc(sb['url'])}\n"
-         f"صورة افتراضية: {'✅' if DEFAULT_IMG.exists() else '—'}")
+         f"التوقيع: الصحفي الغزاوي (داخل الرسالة)")
     return t, [
         [tbtn("dedup", "set"), tbtn("strip", "set")],
         [tbtn("ment", "set"), tbtn("links", "set")],
-        [tbtn("btn", "set"), tbtn("tr", "set")],
+        [tbtn("tr", "set")],
         [B("✏ البادئة", "e:prefix"), B("✏ اللاحقة", "e:suffix")],
-        [B("⏰ تنسيق الوقت", "e:timefmt"), B("🖼 صورة افتراضية", "e:img")],
-        [B("🔗 اسم الزر", "e:btntext"), B("🔗 رابط الزر", "e:btnurl")],
         [B("📤 طريقة النشر", "a:mode"), B("📢 قنوات البث", "p:bc")],
         [B("🔙 رجوع", "p:main")],
     ]
@@ -1118,7 +1149,7 @@ def page_set():
 def page_bc():
     bc = DATA["broadcast"]
     t = (f"<b>📢 قنوات البث</b>\n\nإضافية: {esc(', '.join(bc['extra_channels'])) or '—'}\n"
-         f"احتياطية: {esc(bc['fallback_channel']) or '—'}\n\nيجب أن يكون الحساب/البوت مشرفاً فيها.")
+         f"احتياطية: {esc(bc['fallback_channel']) or '—'}")
     return t, [[B("➕ قناة إضافية", "e:extra"), B("➕ قناة احتياطية", "e:fallback")],
                [B("🗑 مسح الكل", "a:clrbc"), B("🔙 رجوع", "p:set")]]
 
@@ -1126,7 +1157,7 @@ def page_bc():
 def page_hist():
     h = DATA["stats"].get("history", [])[-15:][::-1]
     lines = [f"{it['ts'][11:16]} • <b>{esc(it['source'])}</b>\n   {esc(it['preview'])}" for it in h]
-    return "<b>📜 آخر المنشورات</b>\n\n" + ("\n".join(lines) or "لا يوجد سجل بعد."), [[B("🔙 رجوع", "p:main")]]
+    return "<b>📜 آخر المنشورات</b>\n\n" + ("\n".join(lines) or "لا يوجد سجل."), [[B("🔙 رجوع", "p:main")]]
 
 
 def page_diag():
@@ -1136,18 +1167,16 @@ def page_diag():
              f"الحساب: {esc(r['me'])}{' ⭐' if PREMIUM else ''}",
              f"القناة: {esc(r['target_title'] or TARGET)}",
              f"صلاحية النشر (حسابك): {yn(r['user_can_post'])}",
-             f"صلاحية النشر (البوت): {yn(r['bot_can_post']) if bot else '— غير مفعّل'}",
+             f"صلاحية النشر (البوت): {yn(r['bot_can_post']) if bot else '—'}",
              f"طريقة النشر: {publish_label()}",
-             f"آخر فحص للمصادر: منذ {ago(r['last_poll'])}",
-             f"وقت التشغيل: {ago(r['started'])}",
-             f"حفظ سحابي (Gist): {'✅' if GIST_ID and GITHUB_TOKEN else '❌ غير مفعّل — تضيع البيانات عند إعادة النشر'}"]
+             f"آخر فحص: منذ {ago(r['last_poll'])}",
+             f"التشغيل: {ago(r['started'])}",
+             f"حفظ سحابي: {'✅' if GIST_ID and GITHUB_TOKEN else '❌'}"]
     if not (r["user_can_post"] or r["bot_can_post"]):
-        lines.append("\n🚨 لا توجد صلاحية نشر! أضف الحساب أو البوت كمشرف مع صلاحية «نشر الرسائل».")
-    elif bot and not r["bot_can_post"]:
-        lines.append("\n💡 أضف البوت كمشرف في القناة ليظهر زر المصدر الحقيقي تحت الأخبار.")
+        lines.append("\n🚨 لا توجد صلاحية نشر! أضف الحساب أو البوت كمشرف.")
     if r["last_error"]:
         lines.append(f"\nآخر خطأ:\n<code>{esc(r['last_error'][:250])}</code>")
-    return "\n".join(lines), [[B("🔄 إعادة الفحص", "a:diag"), B("🧪 اختبار النشر", "a:test")],
+    return "\n".join(lines), [[B("🔄 فحص", "a:diag"), B("🧪 اختبار", "a:test")],
                               [B("🔙 رجوع", "p:main")]]
 
 
@@ -1168,7 +1197,7 @@ async def out(ev, text, btns):
     except errors.MessageNotModifiedError:
         pass
     except Exception as e:
-        log.warning(f"عرض الصفحة: {e}")
+        log.warning(f"عرض: {e}")
 
 
 async def show(ev, page="main", notice=""):
@@ -1178,24 +1207,18 @@ async def show(ev, page="main", notice=""):
 
 PROMPTS = {
     "add_source": "📡 أرسل يوزر القناة أو رابطها (أو رابط دعوة خاص).",
-    "bl_word": "🚫 أرسل الكلمة أو العبارة المراد حظرها.",
-    "bl_repl": "أرسل نصاً يُنشر بدل الخبر المحظور، أو أرسل <b>-</b> للمنع فقط دون نشر شيء.",
+    "bl_word": "🚫 أرسل الكلمة المراد حظرها.",
+    "bl_repl": "أرسل نصاً بديلاً، أو <b>-</b> للمنع فقط.",
     "rep_from": "🔁 أرسل الكلمة الأصلية.",
-    "rep_to": "أرسل الكلمة البديلة (أو <b>-</b> للحذف).",
-    "kw_word": "🔆 أرسل الكلمة التي تريد تمييزها بخط عريض.",
-    "set_prefix": "✏ أرسل البادئة (يدعم التنسيق) أو <b>-</b> للحذف.",
-    "set_suffix": "✏ أرسل اللاحقة (يدعم التنسيق) أو <b>-</b> للحذف.",
-    "set_time_format": "⏰ أرسل تنسيق الوقت مثل <code>%H:%M - %d/%m/%Y</code> أو <b>-</b> للإيقاف.",
-    "btn_text": "🔗 أرسل اسم الزر.",
-    "btn_url": "🔗 أرسل الرابط أو @يوزر.",
-    "set_image": "🖼 أرسل صورة (تُنشر مع الأخبار النصية فقط) أو <b>-</b> للحذف.",
+    "rep_to": "أرسل البديلة (أو <b>-</b> للحذف).",
+    "kw_word": "🔆 أرسل الكلمة للتمييز.",
+    "set_prefix": "✏ أرسل البادئة أو <b>-</b> للحذف.",
+    "set_suffix": "✏ أرسل اللاحقة أو <b>-</b> للحذف.",
     "add_extra": "📢 أرسل @يوزر القناة الإضافية.",
     "set_fallback": "📢 أرسل @يوزر القناة الاحتياطية.",
-    "time_range": "🕒 أرسل المدة بالشكل <code>08:00-23:00</code>",
 }
-EDIT_MAP = {"prefix": ("set_prefix", "set"), "suffix": ("set_suffix", "set"), "timefmt": ("set_time_format", "set"),
-            "btntext": ("btn_text", "set"), "btnurl": ("btn_url", "set"), "img": ("set_image", "set"),
-            "extra": ("add_extra", "bc"), "fallback": ("set_fallback", "bc"), "timerange": ("time_range", "flt")}
+EDIT_MAP = {"prefix": ("set_prefix", "set"), "suffix": ("set_suffix", "set"),
+            "extra": ("add_extra", "bc"), "fallback": ("set_fallback", "bc")}
 
 
 async def ask(ev, action, back, ctx=None):
@@ -1211,90 +1234,40 @@ async def handle_pending(ev, st, text):
     a, back, ctx = st["action"], st["back"], st["ctx"]
     dash = text.strip() == "-"
     if a == "add_source":
-        try:
-            msg = await add_source(await resolve_and_join(text))
-        except Exception as e:
-            msg = f"❌ {esc(str(e)[:120])}"
+        msg = await add_source_token(text)
         return await show(ev, "src", msg)
     if a == "bl_word":
         return await ask(ev, "bl_repl", "cnt", {"word": text.strip()})
     if a == "bl_repl":
         DATA["blacklist"].append({"word": ctx["word"], "replacement": "" if dash else html_of(ev)})
         mark_dirty()
-        return await show(ev, "cl:bl", "✅ تمت الإضافة")
+        return await show(ev, "cl:bl", "✅")
     if a == "rep_from":
         return await ask(ev, "rep_to", "cnt", {"from": text.strip()})
     if a == "rep_to":
         DATA["replacements"].append({"from": ctx["from"], "to": "" if dash else text.strip()})
         mark_dirty()
-        return await show(ev, "cl:rep", "✅ تمت الإضافة")
+        return await show(ev, "cl:rep", "✅")
     if a == "kw_word":
         DATA["keywords_color"].append({"word": text.strip()})
         mark_dirty()
-        return await show(ev, "cl:kw", "✅ تمت الإضافة")
+        return await show(ev, "cl:kw", "✅")
     if a in ("set_prefix", "set_suffix"):
         dset("prefix" if a == "set_prefix" else "suffix", "" if dash else html_of(ev))
-        return await show(ev, "set", "✅ تم")
-    if a == "set_time_format":
-        try:
-            datetime.now().strftime(text)
-            dset("time_format", "" if dash else text.strip())
-            return await show(ev, "set", "✅ تم")
-        except Exception:
-            return await show(ev, "set", "❌ تنسيق غير صالح")
-    if a == "btn_text":
-        dset("source_button.text", text.strip()[:64] or "المصدر")
-        return await show(ev, "set", "✅ تم")
-    if a == "btn_url":
-        url = text.strip()
-        if re.fullmatch(r"@?[A-Za-z0-9_]{4,}", url):
-            url = "https://t.me/" + url.lstrip("@")
-        if url.startswith(("http://", "https://", "tg://")):
-            dset("source_button.url", url)
-            return await show(ev, "set", "✅ تم")
-        return await show(ev, "set", "❌ رابط غير صالح")
-    if a == "set_image":
-        if dash:
-            DEFAULT_IMG.unlink(missing_ok=True)
-            return await show(ev, "set", "✅ حُذفت الصورة")
-        if ev.photo:
-            await ev.download_media(file=str(DEFAULT_IMG))
-            return await show(ev, "set", "✅ حُفظت الصورة (محلياً على السيرفر)")
-        PENDING[ev.sender_id] = st
-        return await ev.respond("أرسل <b>صورة</b> أو - للحذف.", parse_mode="html")
+        return await show(ev, "set", "✅")
     if a in ("add_extra", "set_fallback"):
         ident = text.strip().lstrip("@")
         try:
             await client.get_entity(ident)
         except Exception as e:
-            return await show(ev, "bc", f"❌ تعذّر الوصول: {esc(str(e)[:80])}")
+            return await show(ev, "bc", f"❌ {esc(str(e)[:80])}")
         if a == "add_extra":
             DATA["broadcast"]["extra_channels"].append(ident)
         else:
             DATA["broadcast"]["fallback_channel"] = ident
         mark_dirty()
-        return await show(ev, "bc", "✅ تم")
-    if a == "time_range":
-        m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})\s*", text)
-        if not m or int(m[1]) > 23 or int(m[3]) > 23 or int(m[2]) > 59 or int(m[4]) > 59:
-            return await show(ev, "flt", "❌ صيغة غير صحيحة")
-        DATA["filters"]["time"]["start"] = f"{int(m[1]):02d}:{m[2]}"
-        DATA["filters"]["time"]["end"] = f"{int(m[3]):02d}:{m[4]}"
-        mark_dirty()
-        return await show(ev, "flt", "✅ تم")
+        return await show(ev, "bc", "✅")
     return await show(ev, back)
-
-
-async def on_admin_msg(ev):
-    if ev.sender_id not in ADMIN_IDS:
-        return
-    text = (ev.raw_text or "").strip()
-    st = PENDING.pop(ev.sender_id, None)
-    if text.startswith("/"):
-        return await show(ev, "main")
-    if st:
-        return await handle_pending(ev, st, text)
-    await show(ev, "main")
 
 
 async def do_action(ev, act):
@@ -1303,14 +1276,14 @@ async def do_action(ev, act):
         mark_dirty()
         return await show(ev, "main")
     if act == "now":
-        await out(ev, "⏳ جارٍ نشر آخر خبر من كل مصدر...", None)
+        await out(ev, "⏳ جارٍ النشر...", None)
         return await show(ev, "main", await publish_latest_now())
     if act == "test":
-        await out(ev, "⏳ جارٍ الاختبار...", None)
+        await out(ev, "⏳ اختبار...", None)
         try:
             msg = await test_publish()
         except Exception as e:
-            msg = f"❌ فشل الاختبار: {esc(type(e).__name__)}: {esc(str(e)[:150])}"
+            msg = f"❌ {esc(type(e).__name__)}: {esc(str(e)[:150])}"
         await refresh_perms()
         return await show(ev, "diag", msg)
     if act == "diag":
@@ -1350,13 +1323,13 @@ async def route(ev, p):
             mark_dirty()
             return await show(ev, "src")
         if p[1] == "d":
-            return await out(ev, f"هل تريد حذف <b>{esc(DATA['sources'][key]['title'])}</b>؟",
-                             [[B("✅ نعم، احذف", f"s:dd:{i}"), B("إلغاء", "p:src")]])
+            return await out(ev, f"حذف <b>{esc(DATA['sources'][key]['title'])}</b>؟",
+                             [[B("✅ نعم", f"s:dd:{i}"), B("إلغاء", "p:src")]])
         if p[1] == "dd":
             for f in ("sources", "baseline", "seen"):
                 DATA[f].pop(key, None)
             mark_dirty()
-            return await show(ev, "src", "🗑 تم الحذف")
+            return await show(ev, "src", "🗑 حُذف")
     if k == "t" and p[1] in TEMPLATES:
         DATA["template"] = p[1]
         mark_dirty()
@@ -1407,9 +1380,64 @@ async def on_cb(ev):
     except Exception as e:
         log.error(f"callback: {e}", exc_info=True)
         try:
-            await show(ev, "main", f"❌ خطأ: {esc(str(e)[:120])}")
+            await show(ev, "main", f"❌ {esc(str(e)[:120])}")
         except Exception:
             pass
+
+
+# ============================================================
+# /add عبر الأمر المباشر
+# ============================================================
+async def cmd_add(ev):
+    """/add @channel أو /add https://t.me/xxx"""
+    if ev.sender_id not in ADMIN_IDS:
+        return
+    text = (ev.raw_text or "").strip()
+    parts = text.split(None, 1)
+    if len(parts) < 2:
+        return await ev.respond(
+            "📡 <b>إضافة مصدر</b>\n\n"
+            "الطريقة 1: <code>/add @username</code>\n"
+            "الطريقة 2: <code>/add https://t.me/xxx</code>\n"
+            "الطريقة 3: أعد توجيه رسالة من القناة إلى هنا.",
+            parse_mode="html")
+    msg = await add_source_token(parts[1])
+    await ev.respond(msg, parse_mode="html")
+
+
+async def cmd_add_forward(ev):
+    """إعادة توجيه رسالة من قناة → إضافتها كمصدر"""
+    if ev.sender_id not in ADMIN_IDS:
+        return
+    fwd = ev.message.fwd_from
+    if not fwd:
+        return
+    try:
+        ent = await client.get_entity(fwd.from_id or fwd.channel_id)
+        if not ent:
+            return await ev.respond("❌ تعذّر التعرف على القناة.", parse_mode="html")
+        msg = await add_source_ent(ent)
+        await ev.respond(msg, parse_mode="html")
+    except Exception as e:
+        await ev.respond(f"❌ {esc(str(e)[:150])}", parse_mode="html")
+
+
+async def on_admin_msg(ev):
+    if ev.sender_id not in ADMIN_IDS:
+        return
+    text = (ev.raw_text or "").strip()
+    # ✅ /add
+    if text.startswith("/add"):
+        return await cmd_add(ev)
+    # ✅ إعادة توجيه
+    if ev.message.fwd_from:
+        return await cmd_add_forward(ev)
+    st = PENDING.pop(ev.sender_id, None)
+    if text.startswith("/"):
+        return await show(ev, "main")
+    if st:
+        return await handle_pending(ev, st, text)
+    await show(ev, "main")
 
 
 # ============================================================
@@ -1451,7 +1479,7 @@ async def main():
         log.error("❌ API_ID / API_HASH / SESSION_STRING ناقصة.")
         return
     if not ADMIN_IDS:
-        log.warning("⚠️ ADMIN_IDS فارغة — لوحة التحكم لن تعمل.")
+        log.warning("⚠️ ADMIN_IDS فارغة.")
 
     DATA = load_local()
     remote = await gist_load()
@@ -1473,12 +1501,11 @@ async def main():
     try:
         TARGET_ENT = await client.get_entity(TARGET_IDENT)
         RT["target_title"] = getattr(TARGET_ENT, "title", TARGET)
-        log.info(f"✅ القناة الهدف: {RT['target_title']}")
+        log.info(f"✅ القناة: {RT['target_title']}")
     except Exception as e:
         log.error(f"❌ لا يمكن الوصول إلى {TARGET}: {e}")
         return
 
-    # مصادر بلا baseline (بعد فقدان البيانات) → لا نغرق القناة بأخبار قديمة
     for key in list(DATA["sources"]):
         if key not in DATA["baseline"]:
             try:
@@ -1505,13 +1532,13 @@ async def main():
     await refresh_perms()
     log.info(f"صلاحية النشر — الحساب: {RT['user_can_post']} | البوت: {RT['bot_can_post']}")
     if not (RT["user_can_post"] or RT["bot_can_post"]):
-        log.error(f"❌ لا توجد صلاحية نشر في {TARGET}! أضف الحساب أو البوت كمشرف (نشر الرسائل).")
+        log.error(f"❌ لا توجد صلاحية نشر في {TARGET}!")
 
     asyncio.create_task(saver_loop())
     asyncio.create_task(poller())
     asyncio.create_task(watchdog())
 
-    log.info(f"🚀 يعمل — المصادر: {len(DATA['sources'])} → {TARGET} | فحص كل {POLL_SECONDS}ث | عمر أقصى {MAX_AGE_MIN}د")
+    log.info(f"🚀 يعمل — المصادر: {len(DATA['sources'])} → {TARGET}")
     try:
         await client.run_until_disconnected()
     finally:
