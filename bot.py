@@ -1,20 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-بوت نشر الأخبار الاحترافي - الإصدار 12
+بوت نشر الأخبار الاحترافي - الإصدار 13
 =========================================
 المتطلبات:   pip install "telethon>=1.37" aiohttp cryptg
 المتغيرات:   API_ID, API_HASH, SESSION_STRING, TARGET_CHANNEL, BOT_TOKEN, ADMIN_IDS
-اختيارية:    GIST_ID, GITHUB_TOKEN, PORT, TZ_NAME, POLL_SECONDS, MAX_AGE_MIN, MAX_MEDIA_MB
+اختيارية:    GIST_ID, GITHUB_TOKEN, PORT, TZ_NAME, POLL_MIN_AGE, POST_DELAY, MAX_MEDIA_MB
 
-الجديد في 12:
-  • /add لإضافة مصدر عبر يوزر أو إعادة توجيه رسالة.
+الجديد في 13:
+  • لا حدود على العمر ولا على عدد النشر — كل خبر جديد يُنشر فوراً في قناتك.
+  • فحص ديناميكي حسب نشاط كل مصدر (5-60 ثانية) لتقليل FloodWait.
+  • baseline يُحدَّث دائماً → صفر أخبار مفقودة، صفر أخبار قديمة.
+  • لا فلتر وقت — يعمل 24/7.
+  • /add عبر يوزر أو إعادة توجيه رسالة.
   • منشن @Journalist_Gazan كرابط احترافي أسفل كل رسالة (بدون أزرار).
   • ترجمة تلقائية: العربي أعلى والإنجليزي أسفل بنفس الرسالة.
-  • إخفاء روابط المصادر واليوزرات غير قناتك بشكل احترافي.
-  • لا أزرار تنسيق وقت 24 — التوقيت 12 ساعة.
-  • حذف القالب الشفاف.
+  • إخفاء روابط المصادر واليوزرات غير قناتك.
   • «🔴 عاجل الآن» أعلى كل خبر.
-  • لا يفوت أي خبر خلال 7 أيام، يمنع المكرر فقط.
+  • توقيت 12 ساعة، وحذف القالب الشفاف.
 """
 
 import os
@@ -61,10 +63,7 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 TZ_NAME = os.getenv("TZ_NAME", "Asia/Gaza")
 
-# ✅ فحص أسرع ومنع تفويت الأخبار
-POLL_SECONDS = int(os.getenv("POLL_SECONDS", "10"))
 POLL_MIN_AGE = int(os.getenv("POLL_MIN_AGE", "2"))
-MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "10080"))   # 7 أيام
 POST_DELAY = float(os.getenv("POST_DELAY", "1.2"))
 MAX_RETRIES = 5
 MAX_MEDIA_BYTES = int(os.getenv("MAX_MEDIA_MB", "200")) * 1024 * 1024
@@ -72,8 +71,10 @@ DEDUP_TTL = 24 * 3600
 CAPTION_LIMIT = 1024
 TEXT_LIMIT = 4096
 
+# سرعات الفحص الديناميكي
+SPEED_FAST, SPEED_NORMAL, SPEED_SLOW, SPEED_IDLE = 5, 10, 20, 60
+
 DATA_FILE = Path("data.json")
-DEFAULT_IMG = Path("default_image.jpg")
 TMP_DIR = Path(tempfile.gettempdir()) / "newsbot"
 TMP_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -112,16 +113,14 @@ DEFAULT = {
     "publish_mode": "auto",
     "prefix": "",
     "suffix": "",
-    "time_format": "%I:%M %p",       # ✅ 12 ساعة
+    "time_format": "%I:%M %p",
     "hide_source_links": True,
-    "convert_mentions": False,        # ✅ نُخفي المنشن بدل تحويله
+    "convert_mentions": False,
     "strip_emoji": True,
-    "auto_translate": True,           # ✅ ترجمة تلقائية عربي/إنجليزي
-    "translate_to": "en",
+    "auto_translate": True,
     "filters": {
         "lang": {"enabled": False, "allowed": ["ar", "en"]},
         "media": {"enabled": False, "mode": "with"},
-        "time": {"enabled": False, "start": "00:00", "end": "23:59"},
     },
     "notifications": {"on_post": False, "on_error": True, "on_blocked": True, "on_conn_lost": True},
     "broadcast": {"extra_channels": [], "fallback_channel": ""},
@@ -139,16 +138,17 @@ PREMIUM = False
 PENDING: dict = {}
 RETRY: dict = {}
 ENTS: dict = {}
+ACTIVITY: dict = {}
 RT = {"user_can_post": False, "bot_can_post": False, "last_poll": 0.0, "last_error": "",
       "me": "", "target_title": "", "started": time.time()}
 
-# ✅ توقيع الصحفي الغزاوي داخل الرسالة
 SIGNATURE = (
     '\n\n━━━━━━━━━━━━━━━━\n'
     '📰 <a href="https://t.me/Journalist_Gazan"><b>الصحفي الغزاوي</b></a>\n'
     '🔗 <a href="https://t.me/Journalist_Gazan">t.me/Journalist_Gazan</a>'
 )
 URGENT = "🔴 عاجل الآن\n\n"
+MY_USER = TARGET.lower()
 
 
 def mark_dirty():
@@ -184,16 +184,6 @@ def pstat(key: str) -> dict:
     return DATA["stats"]["per_source"].setdefault(key, {"posted": 0, "skipped": 0, "errors": 0})
 
 
-def load_local() -> dict:
-    d = json.loads(json.dumps(DEFAULT))
-    if DATA_FILE.exists():
-        try:
-            deep_merge(d, json.loads(DATA_FILE.read_text(encoding="utf-8")))
-        except Exception as e:
-            log.error(f"قراءة data.json فشلت: {e}")
-    return normalize_data(d)
-
-
 def normalize_data(d: dict) -> dict:
     bl = []
     for item in d.get("blacklist", []):
@@ -204,14 +194,24 @@ def normalize_data(d: dict) -> dict:
     d["blacklist"] = bl
     for v in d.get("sources", {}).values():
         v.setdefault("enabled", True)
-    # ✅ لا قالب شفاف
     if d.get("template") not in TEMPLATES:
         d["template"] = "classic"
-    # ✅ توافق مع النسخة القديمة
+    if "filters" in d and "time" in d["filters"]:
+        d["filters"].pop("time", None)
     if d.get("translate") and "enabled" in d["translate"]:
         d["auto_translate"] = bool(d["translate"].get("enabled")) or d.get("auto_translate", True)
         d.pop("translate", None)
     return d
+
+
+def load_local() -> dict:
+    d = json.loads(json.dumps(DEFAULT))
+    if DATA_FILE.exists():
+        try:
+            deep_merge(d, json.loads(DATA_FILE.read_text(encoding="utf-8")))
+        except Exception as e:
+            log.error(f"قراءة data.json فشلت: {e}")
+    return normalize_data(d)
 
 
 async def gist_load():
@@ -275,7 +275,6 @@ PROMO = re.compile(
     r"(اشترك|إشترك|اشتراك|تابعنا|تابعونا|انضم|انضموا|للانضمام|قناتنا|رابط|للمزيد|"
     r"المصدر|مصدر|للتواصل|للاعلان|للإعلان|join|subscribe|follow|source|via)", re.I)
 MARK = "\x00"
-MY_USER = TARGET.lower()
 
 TAG_ALIAS = [
     (re.compile(r"<strong\b([^>]*)>", re.I), r"<b\1>"), (re.compile(r"</strong>", re.I), "</b>"),
@@ -307,7 +306,6 @@ def strip_emoji(text: str) -> str:
 
 
 def remove_mentions(text: str) -> str:
-    # ✅ احتفظ بمنشن قناتك فقط
     def sub(m):
         name = m.group(0).lstrip("@").lower()
         return m.group(0) if name == MY_USER else ""
@@ -321,12 +319,11 @@ def convert_mentions_to_links(text: str) -> str:
         name = m.group(1)
         if name.lower() == MY_USER:
             return f'<a href="https://t.me/{name}"><b>@{name}</b></a>'
-        return ""  # إخفاء اليوزرات الأخرى
+        return ""
     return re.sub(r"(?<![\w/@.])@([A-Za-z][A-Za-z0-9_]{3,31})", rep, text)
 
 
 def clean_html(h: str) -> str:
-    """يحذف روابط المصادر واليوزرات غير قناتك، ويحتفظ بمنشنك."""
     def anchor_sub(m):
         href, txt = m.group(1), m.group(2)
         if MY_USER in href.lower():
@@ -395,7 +392,6 @@ def apply_keywords(h: str) -> str:
     return h
 
 
-# ✅ لا قالب شفاف
 TEMPLATES = {
     "classic":  "عنوان عريض ثم النص",
     "headline": "عنوان عريض + النص داخل اقتباس",
@@ -420,7 +416,6 @@ def apply_template(h: str) -> str:
                 body = f"<b>{first}</b>\n\n{rest}"
         else:
             body = h
-    # ✅ عاجل في الأعلى
     return f"<b>{URGENT}</b>{body}"
 
 
@@ -454,20 +449,17 @@ async def translate_text(text: str, to: str = "en") -> str:
 
 
 async def build_html(m):
-    """يرجع (html نهائي, نص أساسي للمقارنة)."""
     h = normalize_tags(tl_html.unparse(m.raw_text, m.entities or []))
     if DATA.get("hide_source_links", True):
         h = clean_html(h)
     h = re.sub(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", r"\1", h, flags=re.S | re.I)
     if DATA.get("strip_emoji", True):
         h = strip_emoji(h)
-    # ✅ احتفظ بمنشنك كرابط، احذف الباقي
     h = convert_mentions_to_links(h) if DATA.get("convert_mentions") else remove_mentions(h)
     h = apply_keywords(apply_replacements(h))
     h = h.strip()
     core = tl_html.parse(h)[0] if h else ""
 
-    # ✅ ترجمة تلقائية: عربي أعلى / إنجليزي أسفل
     if DATA.get("auto_translate") and core:
         lang = detect_lang(core)
         if lang == "ar":
@@ -493,15 +485,6 @@ def match_blacklist(raw: str):
         if w and w in low:
             return it
     return None
-
-
-def passes_time_filter() -> bool:
-    f = DATA["filters"]["time"]
-    if not f.get("enabled"):
-        return True
-    now = datetime.now(TZ).strftime("%H:%M")
-    s, e = f.get("start", "00:00"), f.get("end", "23:59")
-    return (s <= now <= e) if s <= e else (now >= s or now <= e)
 
 
 def passes_lang_filter(text: str) -> bool:
@@ -540,8 +523,8 @@ def remember(sig: str):
     now = time.time()
     for k in [k for k, t in r.items() if now - t > DEDUP_TTL]:
         r.pop(k, None)
-    if len(r) > 1000:
-        for k, _ in sorted(r.items(), key=lambda kv: kv[1])[:150]:
+    if len(r) > 2000:
+        for k, _ in sorted(r.items(), key=lambda kv: kv[1])[:200]:
             r.pop(k, None)
 
 
@@ -621,8 +604,20 @@ async def _send(cl, ent, html_text: str, items, as_bot: bool):
     async def send_text():
         chunks = split_message(plain, ents)
         for t, e in chunks:
-            sent.append(await cl.send_message(ent, t, formatting_entities=e,
-                                              link_preview=False, buttons=None))
+            for attempt in range(3):
+                try:
+                    sent.append(await cl.send_message(
+                        ent, t, formatting_entities=e,
+                        link_preview=False, buttons=None))
+                    break
+                except errors.FloodWaitError as fw:
+                    wait = min(fw.seconds + 2, 120)
+                    log.warning(f"⏳ FloodWait {fw.seconds}ث على النشر")
+                    await asyncio.sleep(wait)
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(2 ** attempt)
 
     if not items:
         await send_text()
@@ -639,7 +634,8 @@ async def _send(cl, ent, html_text: str, items, as_bot: bool):
                 sent.append(await cl.send_file(ent, files[0], caption=caption,
                                                parse_mode="html", buttons=None))
             else:
-                res = await cl.send_file(ent, files, caption=[caption] + [""] * (len(files) - 1),
+                res = await cl.send_file(ent, files,
+                                         caption=[caption] + [""] * (len(files) - 1),
                                          parse_mode="html")
                 sent.extend(res if isinstance(res, list) else [res])
             if not cap_ok:
@@ -717,8 +713,6 @@ def skip(key: str, why: str):
 
 async def publish(key, msgs):
     title = DATA["sources"].get(key, {}).get("title", key)
-    if not passes_time_filter():
-        return skip(key, "فلتر الوقت")
 
     text_msg = next((m for m in msgs if m.raw_text), None)
     raw = text_msg.raw_text if text_msg else ""
@@ -776,10 +770,9 @@ async def publish(key, msgs):
     st["posted"] += 1
     pstat(key)["posted"] += 1
     st["history"].append({"ts": datetime.now(TZ).isoformat(), "source": title, "preview": (core or "[وسائط]")[:80]})
-    st["history"] = st["history"][-100:]
+    st["history"] = st["history"][-200:]
     log.info(f"✅ نُشر من: {title}")
     await notify("post", f"✅ نُشر من: <b>{esc(title)}</b>")
-    await asyncio.sleep(POST_DELAY)
 
 
 async def handle_group(chat_id, msgs, force: bool = False):
@@ -817,7 +810,7 @@ async def handle_group(chat_id, msgs, force: bool = False):
             for m in new:
                 if m.id not in seen:
                     seen.append(m.id)
-            del seen[:-300]
+            del seen[:-500]
         mark_dirty()
 
 
@@ -834,57 +827,129 @@ async def on_album(ev):
         await handle_group(ev.chat_id, list(ev.messages))
 
 
+# ============================================================
+# نشاط المصادر
+# ============================================================
+def activity_for(key: str) -> dict:
+    return ACTIVITY.setdefault(key, {
+        "last_id": DATA["baseline"].get(key, 0),
+        "speed": SPEED_NORMAL,
+        "last_check": 0.0,
+    })
+
+
+def update_speed(key: str, new_count: int):
+    a = activity_for(key)
+    if new_count >= 3:
+        a["speed"] = SPEED_FAST
+    elif new_count >= 1:
+        a["speed"] = SPEED_NORMAL
+    else:
+        a["speed"] = min(a["speed"] + 5, SPEED_IDLE)
+
+
 async def poller():
     last_conn = True
+
+    # ضبط baseline عند أول تشغيل
+    for key, src in list(DATA["sources"].items()):
+        if DATA["baseline"].get(key, 0) == 0:
+            try:
+                msgs = await client.get_messages(int(key), limit=1)
+                DATA["baseline"][key] = msgs[0].id if msgs else 0
+                activity_for(key)["last_id"] = DATA["baseline"][key]
+                log.info(f"🔧 baseline {src.get('title', key)} = {DATA['baseline'][key]}")
+            except Exception as e:
+                log.warning(f"baseline {key}: {e}")
+            await asyncio.sleep(0.5)
+
     while True:
-        await asyncio.sleep(POLL_SECONDS)
         try:
             if not client.is_connected():
                 if last_conn:
                     last_conn = False
-                    await notify("conn_lost", "⚠️ انقطع الاتصال — إعادة المحاولة...")
-                await client.connect()
+                    await notify("conn_lost", "⚠️ انقطع الاتصال...")
+                try:
+                    await client.connect()
+                except Exception:
+                    pass
+                await asyncio.sleep(5)
                 continue
             if not last_conn:
                 last_conn = True
                 log.info("✅ استُعيد الاتصال")
+
             RT["last_poll"] = time.time()
             now = datetime.now(timezone.utc)
+            next_wait = SPEED_IDLE
+
             for key, src in list(DATA["sources"].items()):
                 if not src.get("enabled", True):
                     continue
+                a = activity_for(key)
+                elapsed = time.time() - a["last_check"]
+                if elapsed < a["speed"]:
+                    next_wait = min(next_wait, max(1, a["speed"] - elapsed))
+                    continue
+                a["last_check"] = time.time()
+
                 try:
-                    msgs = await client.get_messages(int(key), limit=30)
+                    msgs = await client.get_messages(int(key), limit=20)
                 except errors.FloodWaitError as e:
-                    await asyncio.sleep(e.seconds + 1)
+                    wait = min(e.seconds + 1, 900)
+                    log.warning(f"⏳ FloodWait {e.seconds}ث — انتظار {wait}ث")
+                    await asyncio.sleep(wait)
                     continue
                 except Exception as e:
                     src["last_error"] = f"فحص: {str(e)[:80]}"
                     log.warning(f"poll {key}: {e}")
                     continue
+
                 base = DATA["baseline"].get(key, 0)
                 seen = set(DATA["seen"].get(key, []))
-                # ✅ لا تفوّت أي خبر، فقط المكرر
+
                 fresh = []
                 for m in msgs:
-                    if m.action or m.id <= base or m.id in seen:
+                    if m.action:
                         continue
-                    age = (now - m.date).total_seconds()
-                    if age < POLL_MIN_AGE:
+                    if m.id <= base:
                         continue
-                    if age > MAX_AGE_MIN * 60:
+                    if m.id in seen:
+                        continue
+                    if (now - m.date).total_seconds() < POLL_MIN_AGE:
                         continue
                     fresh.append(m)
+
+                if msgs:
+                    new_base = max(m.id for m in msgs)
+                    if new_base > base:
+                        DATA["baseline"][key] = new_base
+                        mark_dirty()
+
+                if not fresh:
+                    update_speed(key, 0)
+                    next_wait = min(next_wait, a["speed"])
+                    continue
+
+                fresh.sort(key=lambda m: m.id)
                 groups = {}
                 for m in fresh:
                     groups.setdefault(m.grouped_id or f"s{m.id}", []).append(m)
-                if groups:
-                    log.info(f"🔍 poll {src.get('title', key)}: {len(groups)} خبر جديد")
+
+                log.info(f"🔍 {src.get('title', key)}: {len(fresh)} خبر جديد — نشر {len(groups)} دفعة")
+
                 for g in sorted(groups.values(), key=lambda g: g[0].id):
                     await handle_group(int(key), g)
-                await asyncio.sleep(0.3)
+                    await asyncio.sleep(POST_DELAY)
+
+                update_speed(key, len(fresh))
+                next_wait = min(next_wait, a["speed"])
+
+            await asyncio.sleep(max(1, next_wait))
+
         except Exception as e:
             log.error(f"poller: {e}", exc_info=True)
+            await asyncio.sleep(10)
 
 
 async def refresh_perms():
@@ -921,7 +986,7 @@ async def watchdog():
 
 
 # ============================================================
-# المصادر — /add عبر يوزر أو إعادة توجيه
+# المصادر — /add
 # ============================================================
 async def resolve_and_join(token: str):
     token = token.strip().strip(",;")
@@ -1016,7 +1081,6 @@ TOGGLES = {
     "tr": ("auto_translate", "ترجمة تلقائية"),
     "fl": ("filters.lang.enabled", "فلتر اللغة"),
     "fm": ("filters.media.enabled", "فلتر الوسائط"),
-    "ft": ("filters.time.enabled", "فلتر الوقت"),
     "n1": ("notifications.on_post", "عند كل نشر"),
     "n2": ("notifications.on_error", "عند خطأ"),
     "n3": ("notifications.on_blocked", "عند كلمة محظورة"),
@@ -1078,7 +1142,7 @@ def page_tpl():
     cur = DATA.get("template")
     rows = [[B(f"{'✅' if k == cur else '▫'} {k} — {d}", f"t:{k}")] for k, d in TEMPLATES.items()]
     rows.append([B("🔙 رجوع", "p:main")])
-    return "<b>🎨 قالب النشر</b>\n\nاختر شكل ظهور الخبر:", rows
+    return "<b>🎨 قالب النشر</b>", rows
 
 
 CONTENT = {"bl": ("🚫 الكلمات المحظورة", "blacklist"), "rep": ("🔁 الاستبدالات", "replacements"),
@@ -1114,12 +1178,12 @@ def page_clist(kind):
 def page_flt():
     f = DATA["filters"]
     al = f["lang"].get("allowed", [])
-    return "<b>🔍 الفلاتر</b>", [
+    return "<b>🔍 الفلاتر</b>\n\nالبوت ينشر 24/7 دون توقف.", [
         [tbtn("fl", "flt")],
-        [B(f"{'✅' if 'ar' in al else '⬜'} عربي", "f:lang:ar"), B(f"{'✅' if 'en' in al else '⬜'} إنجليزي", "f:lang:en")],
+        [B(f"{'✅' if 'ar' in al else '⬜'} عربي", "f:lang:ar"),
+         B(f"{'✅' if 'en' in al else '⬜'} إنجليزي", "f:lang:en")],
         [tbtn("fm", "flt")],
         [B("الوضع: " + ("مع وسائط فقط" if f["media"].get("mode") == "with" else "بدون وسائط"), "f:media")],
-        [tbtn("ft", "flt")],
         [B("🔙 رجوع", "p:main")],
     ]
 
@@ -1135,7 +1199,7 @@ def page_set():
          f"البادئة: {esc(d['prefix'][:40]) or '—'}\n"
          f"اللاحقة: {esc(d['suffix'][:40]) or '—'}\n"
          f"تنسيق الوقت: <code>{esc(d['time_format']) or '—'}</code>\n"
-         f"التوقيع: الصحفي الغزاوي (داخل الرسالة)")
+         f"التوقيع: الصحفي الغزاوي")
     return t, [
         [tbtn("dedup", "set"), tbtn("strip", "set")],
         [tbtn("ment", "set"), tbtn("links", "set")],
@@ -1163,17 +1227,25 @@ def page_hist():
 def page_diag():
     r = RT
     yn = lambda v: "✅" if v else "❌"
+    src_lines = []
+    for key, src in list(DATA["sources"].items())[:8]:
+        a = ACTIVITY.get(key, {"speed": SPEED_NORMAL})
+        src_lines.append(f"   • {esc(src.get('title', key)[:22])}: كل {a['speed']}ث")
     lines = ["<b>🩺 التشخيص</b>\n",
              f"الحساب: {esc(r['me'])}{' ⭐' if PREMIUM else ''}",
              f"القناة: {esc(r['target_title'] or TARGET)}",
              f"صلاحية النشر (حسابك): {yn(r['user_can_post'])}",
              f"صلاحية النشر (البوت): {yn(r['bot_can_post']) if bot else '—'}",
              f"طريقة النشر: {publish_label()}",
-             f"آخر فحص: منذ {ago(r['last_poll'])}",
-             f"التشغيل: {ago(r['started'])}",
+             f"⏱ آخر فحص: منذ {ago(r['last_poll'])}",
+             f"⏳ التشغيل: {ago(r['started'])}",
+             f"🔁 فحص ديناميكي: 5-60 ثانية حسب النشاط",
+             f"📤 بلا حد أقصى — كل خبر يُنشر",
              f"حفظ سحابي: {'✅' if GIST_ID and GITHUB_TOKEN else '❌'}"]
+    if src_lines:
+        lines.append("\n<b>نشاط المصادر:</b>\n" + "\n".join(src_lines))
     if not (r["user_can_post"] or r["bot_can_post"]):
-        lines.append("\n🚨 لا توجد صلاحية نشر! أضف الحساب أو البوت كمشرف.")
+        lines.append("\n🚨 لا توجد صلاحية نشر!")
     if r["last_error"]:
         lines.append(f"\nآخر خطأ:\n<code>{esc(r['last_error'][:250])}</code>")
     return "\n".join(lines), [[B("🔄 فحص", "a:diag"), B("🧪 اختبار", "a:test")],
@@ -1328,6 +1400,7 @@ async def route(ev, p):
         if p[1] == "dd":
             for f in ("sources", "baseline", "seen"):
                 DATA[f].pop(key, None)
+            ACTIVITY.pop(key, None)
             mark_dirty()
             return await show(ev, "src", "🗑 حُذف")
     if k == "t" and p[1] in TEMPLATES:
@@ -1386,10 +1459,9 @@ async def on_cb(ev):
 
 
 # ============================================================
-# /add عبر الأمر المباشر
+# /add
 # ============================================================
 async def cmd_add(ev):
-    """/add @channel أو /add https://t.me/xxx"""
     if ev.sender_id not in ADMIN_IDS:
         return
     text = (ev.raw_text or "").strip()
@@ -1406,7 +1478,6 @@ async def cmd_add(ev):
 
 
 async def cmd_add_forward(ev):
-    """إعادة توجيه رسالة من قناة → إضافتها كمصدر"""
     if ev.sender_id not in ADMIN_IDS:
         return
     fwd = ev.message.fwd_from
@@ -1426,10 +1497,8 @@ async def on_admin_msg(ev):
     if ev.sender_id not in ADMIN_IDS:
         return
     text = (ev.raw_text or "").strip()
-    # ✅ /add
     if text.startswith("/add"):
         return await cmd_add(ev)
-    # ✅ إعادة توجيه
     if ev.message.fwd_from:
         return await cmd_add_forward(ev)
     st = PENDING.pop(ev.sender_id, None)
@@ -1506,14 +1575,6 @@ async def main():
         log.error(f"❌ لا يمكن الوصول إلى {TARGET}: {e}")
         return
 
-    for key in list(DATA["sources"]):
-        if key not in DATA["baseline"]:
-            try:
-                last = await client.get_messages(int(key), limit=1)
-                DATA["baseline"][key] = last[0].id if last else 0
-            except Exception:
-                pass
-
     client.add_event_handler(on_new, events.NewMessage())
     client.add_event_handler(on_album, events.Album())
 
@@ -1538,7 +1599,8 @@ async def main():
     asyncio.create_task(poller())
     asyncio.create_task(watchdog())
 
-    log.info(f"🚀 يعمل — المصادر: {len(DATA['sources'])} → {TARGET}")
+    log.info(f"🚀 يعمل 24/7 — المصادر: {len(DATA['sources'])} → {TARGET}")
+    log.info(f"   فحص ديناميكي 5-60ث | بلا حدود | تأخير {POST_DELAY}ث | لا فلتر وقت")
     try:
         await client.run_until_disconnected()
     finally:
