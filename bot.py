@@ -48,7 +48,7 @@ except Exception:
 API_ID = int(os.getenv("API_ID", "0") or 0)
 API_HASH = os.getenv("API_HASH", "").strip()
 SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
-TARGET = os.getenv("TARGET_CHANNEL", "Journalist_Gazan").strip().lstrip("@")
+TARGET = os.getenv("TARGET_CHANNEL", "-1001752658490").strip().lstrip("@")
 TARGET_IDENT = int(TARGET) if re.fullmatch(r"-?\d+", TARGET) else TARGET
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_IDS = {
