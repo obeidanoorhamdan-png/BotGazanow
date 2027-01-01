@@ -1,18 +1,5 @@
-# ==== أساسية للبوت (python-telegram-bot) ====
-python-telegram-bot[job-queue]==21.10
-python-dotenv==1.0.1
-
-# ==== Telethon (حسابك الشخصي — مهم جداً) ====
-telethon>=1.37.0
-
-# ==== HTTP (لـ AI + Gist + الترجمة) ====
-aiohttp==3.11.11
-
-# ==== تسريع التشفير في Telethon (موصى به بشدة) ====
+python-telegram-bot[job-queue]>=21.10,<22
+python-dotenv>=1.0.1,<2
+aiohttp>=3.11.11,<4
+telethon>=1.37.0,<2
 cryptg>=0.4
-
-# ==== (اختياري) قراءة/كتابة .env ====
-python-dotenv==1.0.1
-
-# ==== (اختياري) إذا كنت تستخدم Gist ====
-# لا يحتاج مكتبة إضافية — aiohttp يكفي
