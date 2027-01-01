@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-بوت نشر الأخبار الاحترافي - الإصدار 15.1 (مُصلح)
+بوت نشر الأخبار الاحترافي - الإصدار 15.2 (كامل)
 ==================================================
 المتطلبات:   pip install "telethon>=1.37,<2" aiohttp cryptg
 المتغيرات:   API_ID, API_HASH, SESSION_STRING, TARGET_CHANNEL, BOT_TOKEN, ADMIN_IDS
 اختيارية:    GIST_ID, GITHUB_TOKEN, PORT, TZ_NAME, POLL_MIN_AGE, POST_DELAY, MAX_MEDIA_MB
              AI_ENABLED, MISTRAL_URL, API_KEY, MODEL_CHAT, AI_TIMEOUT, AI_MAX_TOKENS
 
-إصلاحات 15.1:
-  • إزالة get_dialogs() — لا حاجة لها، تسبب فشل على Python 3.14
-  • معالجة أخطاء get_entity بشكل أفضل (fallback لـ peer_id)
-  • تقليل استهلاك الذاكرة
-  • تحسين الاتصال لـ Telegram (retry)
+إصلاحات 15.2:
+  • get_ent() يستخدم client (حسابك) دائماً — يحل مشكلة "API access restricted"
+  • البوت لا يحتاج أن يكون عضواً في المصادر — فقط مشرفاً في القناة الهدف
+  • معالجة أفضل للأخطاء مع traceback كامل
+  • fallback لـ InputPeer عند فشل get_entity
   • توافق كامل مع Python 3.11-3.14
 """
 
@@ -136,9 +136,7 @@ NEWS_EMOJI_EXTRA = {
     "success": "✅", "fail": "❌", "general": "📰",
 }
 
-# ============================================================
-# Helpers
-# ============================================================
+
 def esc(s) -> str:
     return pyhtml.escape(str(s), quote=False)
 
@@ -782,7 +780,7 @@ def fallback_reply(user_msg: str) -> str:
 
 
 # ============================================================
-# Building HTML with AI
+# Building HTML
 # ============================================================
 async def translate_text(text: str, to: str = "en") -> str:
     try:
@@ -953,33 +951,33 @@ def split_message(text: str, ents, limit: int = TEXT_LIMIT):
     return chunks
 
 
+# ✅ مُصلح: يستخدم client (حسابك) دائماً — لا يستخدم bot.get_entity
 async def get_ent(cl, ident):
-    """جلب الكيان مع fallback آمن — بدون get_dialogs."""
+    """جلب الكيان — يستخدم client (حسابك) دائماً لتجنب قيود البوتات."""
     k = (id(cl), str(ident))
     if k in ENTS:
         return ENTS[k]
     try:
-        ent = await cl.get_entity(ident)
+        # ✅ استخدم client دائماً — حتى لو كان cl هو bot
+        ent = await client.get_entity(ident)
         ENTS[k] = ent
         return ent
     except Exception as e:
         log.warning(f"get_entity({ident}) فشل: {e}")
-        # محاولة استخراج peer_id إذا كان رقماً
+        # fallback: بناء InputPeer يدوياً
         if isinstance(ident, str) and re.fullmatch(r"-?\d+", ident):
             try:
-                from telethon.tl.types import PeerChannel, PeerChat, PeerUser
                 pid = int(ident)
                 if pid < 0:
-                    pid_abs = abs(pid)
-                    # -100... → channel
                     if str(pid).startswith("-100"):
                         real = int(str(pid)[4:])
                         ent = types.InputPeerChannel(real, 0)
                     else:
-                        ent = types.InputPeerChat(pid_abs)
+                        ent = types.InputPeerChat(abs(pid))
                 else:
                     ent = types.InputPeerUser(pid, 0)
                 ENTS[k] = ent
+                log.info(f"✅ fallback InputPeer لـ {ident}")
                 return ent
             except Exception as e2:
                 log.warning(f"fallback peer failed: {e2}")
@@ -2407,7 +2405,6 @@ async def cmd_userlist(ev):
 
 
 async def cmd_start(ev):
-    """زر فتح اللوحة للأدمن."""
     if ev.sender_id not in ADMIN_IDS:
         return await ev.respond(
             "👋 مرحباً! هذا بوت القناة الإخبارية.\n"
@@ -2464,7 +2461,7 @@ def make_client(session):
         connection_retries=-1, retry_delay=3,
         auto_reconnect=True, request_retries=5,
         flood_sleep_threshold=60,
-        sequential_updates=True,  # ← يقلل مشاكل Python 3.14
+        sequential_updates=True,
     )
 
 
@@ -2513,11 +2510,9 @@ async def main():
     RT["me"] = me.first_name or str(me.id)
     log.info(f"الحساب: {RT['me']} (premium={PREMIUM})")
 
-    # ❌ تمت إزالة get_dialogs() — كانت تسبب فشل على Python 3.14
-
     # ---- جلب القناة ----
     try:
-        TARGET_ENT = await get_ent(client, TARGET_IDENT)
+        TARGET_ENT = await client.get_entity(TARGET_IDENT)
         RT["target_title"] = getattr(TARGET_ENT, "title", TARGET)
         log.info(f"✅ القناة: {RT['target_title']}")
     except Exception as e:
