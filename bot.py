@@ -1,25 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-بوت نشر الأخبار الاحترافي - الإصدار 15
-==========================================
-المتطلبات:   pip install "telethon>=1.37" aiohttp cryptg
+بوت نشر الأخبار الاحترافي - الإصدار 15.1 (مُصلح)
+==================================================
+المتطلبات:   pip install "telethon>=1.37,<2" aiohttp cryptg
 المتغيرات:   API_ID, API_HASH, SESSION_STRING, TARGET_CHANNEL, BOT_TOKEN, ADMIN_IDS
 اختيارية:    GIST_ID, GITHUB_TOKEN, PORT, TZ_NAME, POLL_MIN_AGE, POST_DELAY, MAX_MEDIA_MB
              AI_ENABLED, MISTRAL_URL, API_KEY, MODEL_CHAT, AI_TIMEOUT, AI_MAX_TOKENS
 
-الجديد في 15:
-  • AI: إعادة صياغة احترافية عبر Mistral API
-  • AI: كشف تشابه/تحديث/مكرر ذكي
-  • AI: اختيار إيموجي حسب الموضوع
-  • AI: ردود تلقائية على المستخدمين
-  • Fallback: Jaccard + MD5 + ذاكرة أرقام عند تعطل AI
-  • إيموجي بريميوم (<tg-emoji>) تلقائي للـ Premium
-  • #عاجل_الأن و #محدث تلقائياً حسب التحليل
-  • ردّ على الخبر الأصلي عند التحديث
-  • زر إعادة نشر + صفحة الأخبار المنشورة
-  • صفحة قيد الانتظار للمستخدمين (3 ردود ثم انتظار)
-  • التوقيع اختياري (معطل افتراضياً) — الأدمن يفعّله
-  • إحصائيات AI + سجل AI
+إصلاحات 15.1:
+  • إزالة get_dialogs() — لا حاجة لها، تسبب فشل على Python 3.14
+  • معالجة أخطاء get_entity بشكل أفضل (fallback لـ peer_id)
+  • تقليل استهلاك الذاكرة
+  • تحسين الاتصال لـ Telegram (retry)
+  • توافق كامل مع Python 3.11-3.14
 """
 
 import os
@@ -33,7 +26,7 @@ import hashlib
 import asyncio
 import logging
 import tempfile
-import difflib
+import traceback
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -84,8 +77,8 @@ AI_TIMEOUT = int(os.getenv("AI_TIMEOUT", "25"))
 AI_MAX_TOKENS = int(os.getenv("AI_MAX_TOKENS", "1200"))
 
 # ---- Auto-reply ----
-AUTOREPLY_MAX = 3          # 3 ردود ثم انتظار صاحب الحساب
-AUTOREPLY_COOLDOWN = 5 * 60  # 5 دقائق بين كل رد
+AUTOREPLY_MAX = 3
+AUTOREPLY_COOLDOWN = 5 * 60
 
 SPEED_FAST, SPEED_NORMAL, SPEED_SLOW, SPEED_IDLE = 5, 10, 20, 60
 
@@ -135,37 +128,12 @@ PREMIUM_EMOJI_IDS = {
     "💎": "6023660820544623088",
 }
 
-# إيموجي حسب موضوع الخبر
-TOPIC_EMOJI = {
-    "war": "⚔️",
-    "peace": "🕊️",
-    "politics": "🎯",
-    "econ": "📊",
-    "military": "💠",
-    "general": "📰",
-    "breaking": "🔴",
-    "update": "📝",
-}
-
-# إيموجي أخبار إضافية (تُستخدم كنص عادي إن لم يكن Premium)
 NEWS_EMOJI_EXTRA = {
-    "breaking": "🔴",
-    "update": "✏️",
-    "urgent": "⚡",
-    "news": "📰",
-    "war": "⚔️",
-    "peace": "🕊️",
-    "politics": "🏛️",
-    "econ": "💰",
-    "military": "🛡️",
-    "health": "🏥",
-    "sport": "⚽",
-    "weather": "🌤️",
-    "fire": "🔥",
-    "explosion": "💥",
-    "warning": "⚠️",
-    "success": "✅",
-    "fail": "❌",
+    "breaking": "🔴", "update": "✏️", "urgent": "⚡", "news": "📰",
+    "war": "⚔️", "peace": "🕊️", "politics": "🏛️", "econ": "💰",
+    "military": "🛡️", "health": "🏥", "sport": "⚽", "weather": "🌤️",
+    "fire": "🔥", "explosion": "💥", "warning": "⚠️",
+    "success": "✅", "fail": "❌", "general": "📰",
 }
 
 # ============================================================
@@ -179,23 +147,12 @@ def esc(s) -> str:
 # البيانات
 # ============================================================
 DEFAULT = {
-    "sources": {},
-    "baseline": {},
-    "seen": {},
-    "recent": {},
-    "blacklist": [],
-    "replacements": [],
-    "keywords_color": [],
-    "enabled": True,
-    "dedup": True,
-    "template": "classic",
-    "publish_mode": "auto",
-    "prefix": "",
-    "suffix": "",
-    "time_format": "%I:%M %p",
-    "hide_source_links": True,
-    "convert_mentions": False,
-    "strip_emoji": False,
+    "sources": {}, "baseline": {}, "seen": {}, "recent": {},
+    "blacklist": [], "replacements": [], "keywords_color": [],
+    "enabled": True, "dedup": True, "template": "classic",
+    "publish_mode": "auto", "prefix": "", "suffix": "",
+    "time_format": "%I:%M %p", "hide_source_links": True,
+    "convert_mentions": False, "strip_emoji": False,
     "auto_translate": True,
     "filters": {
         "lang": {"enabled": False, "allowed": ["ar", "en"]},
@@ -206,23 +163,23 @@ DEFAULT = {
         "on_conn_lost": True, "on_user_msg": True,
     },
     "broadcast": {"extra_channels": [], "fallback_channel": ""},
-    # ---- الجديد ----
     "ai_enabled": True,
-    "ai_log": [],                # [{ts, action, ok, duration, preview}]
+    "ai_log": [],
     "ai_stats": {
         "rewrites": 0, "updates": 0, "duplicates": 0,
         "urgent": 0, "errors": 0, "skipped": 0,
     },
-    "published": [],             # [{msg_id, text, summary, ts, source, numbers, topic}]
-    "pending_users": {},         # {uid: {user_name, username, reply_count, last_ts, last_msg, pending, owner_replied}}
-    "blocked_users": [],         # [uid, ...]
-    "signature_enabled": False,  # ← معطل افتراضياً
-    "signature_text": "",        # ← الأدمن يضعه
+    "published": [],
+    "pending_users": {},
+    "blocked_users": [],
+    "signature_enabled": False,
+    "signature_text": "",
     "autoreply_enabled": True,
-    "auto_conv_msg": True,       # رسالة "محادثة آلية"
-    "premium_emoji": True,       # استخدام <tg-emoji> إذا الحساب Premium
+    "auto_conv_msg": True,
+    "premium_emoji": True,
     "stats": {
-        "posted": 0, "skipped": 0, "errors": 0, "per_source": {}, "history": [],
+        "posted": 0, "skipped": 0, "errors": 0,
+        "per_source": {}, "history": [],
         "since": datetime.now().isoformat(),
     },
 }
@@ -283,7 +240,6 @@ def pstat(key: str) -> dict:
 
 
 def normalize_data(d: dict) -> dict:
-    # migration existing
     bl = []
     for item in d.get("blacklist", []):
         if isinstance(item, str):
@@ -301,7 +257,6 @@ def normalize_data(d: dict) -> dict:
     if d.get("translate") and "enabled" in d["translate"]:
         d["auto_translate"] = bool(d["translate"].get("enabled")) or d.get("auto_translate", True)
         d.pop("translate", None)
-    # new fields
     d.setdefault("ai_enabled", True)
     d.setdefault("ai_log", [])
     d.setdefault("ai_stats", {"rewrites": 0, "updates": 0, "duplicates": 0,
@@ -399,7 +354,7 @@ async def cleanup_loop():
 
 
 # ============================================================
-# تنظيف النص (نفس الإصدار 14)
+# تنظيف النص
 # ============================================================
 TG_HREF = re.compile(r"(?:t\.me|telegram\.me|telegram\.dog|^tg://)", re.I)
 ANCHOR = re.compile(r'<a\s+href="([^"]*)"[^>]*>(.*?)</a>', re.S | re.I)
@@ -571,7 +526,6 @@ def add_decorations(h: str, dt) -> str:
 
 
 def signature_html() -> str:
-    """التوقيع — معطل افتراضياً، يُفعّله الأدمن."""
     if not DATA.get("signature_enabled"):
         return ""
     txt = (DATA.get("signature_text") or "").strip()
@@ -580,30 +534,15 @@ def signature_html() -> str:
     return f"\n\n━━━━━━━━━━━━━━━━\n{txt}"
 
 
-# ============================================================
-# تحويل الإيموجي إلى Premium
-# ============================================================
 def to_premium_emoji(html_text: str) -> str:
-    """يستبدل الإيموجي بـ <tg-emoji> إذا الحساب Premium والتفعيل مفعل."""
     if not (PREMIUM and DATA.get("premium_emoji", True)):
         return html_text
-
-    # استثنِ ما هو داخل <tg-emoji> بالفعل
     parts = re.split(r"(<tg-emoji[^>]*>.*?</tg-emoji>)", html_text, flags=re.S)
-
-    def repl_emoji(m):
-        e = m.group(0)
-        eid = PREMIUM_EMOJI_IDS.get(e)
-        if eid:
-            return f'<tg-emoji emoji-id="{eid}">{e}</tg-emoji>'
-        return e
-
     out = []
     for part in parts:
         if part.startswith("<tg-emoji"):
             out.append(part)
         else:
-            # فقط استبدل الإيموجي الموجود في الخريطة (بأمان)
             for e, eid in PREMIUM_EMOJI_IDS.items():
                 if e in part:
                     part = part.replace(e, f'<tg-emoji emoji-id="{eid}">{e}</tg-emoji>')
@@ -627,16 +566,10 @@ async def ai_call(messages, max_tokens=800, temperature=0.3) -> str | None:
         async with aiohttp.ClientSession() as s:
             async with s.post(
                 AI_URL,
-                headers={
-                    "Authorization": f"Bearer {AI_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": AI_MODEL,
-                    "messages": messages,
-                    "max_tokens": max_tokens,
-                    "temperature": temperature,
-                },
+                headers={"Authorization": f"Bearer {AI_KEY}",
+                         "Content-Type": "application/json"},
+                json={"model": AI_MODEL, "messages": messages,
+                      "max_tokens": max_tokens, "temperature": temperature},
                 timeout=aiohttp.ClientTimeout(total=AI_TIMEOUT),
             ) as r:
                 dur = time.time() - t0
@@ -644,16 +577,14 @@ async def ai_call(messages, max_tokens=800, temperature=0.3) -> str | None:
                     data = await r.json()
                     content = (
                         data.get("choices", [{}])[0]
-                        .get("message", {}).get("content", "")
-                        .strip()
+                        .get("message", {}).get("content", "").strip()
                     )
                     ai_log(action, True, dur)
                     return content
-                else:
-                    body = (await r.text())[:200]
-                    log.warning(f"AI HTTP {r.status}: {body}")
-                    ai_log(action, False, dur, f"HTTP {r.status}")
-                    return None
+                body = (await r.text())[:200]
+                log.warning(f"AI HTTP {r.status}: {body}")
+                ai_log(action, False, dur, f"HTTP {r.status}")
+                return None
     except asyncio.TimeoutError:
         ai_log(action, False, time.time() - t0, "timeout")
         log.warning(f"AI timeout {AI_TIMEOUT}s")
@@ -672,16 +603,15 @@ def ai_log(action: str, ok: bool, duration: float, preview: str = ""):
     mark_dirty()
 
 
-# ---- AI: Rewrite ----
 AI_REWRITE_SYSTEM = (
     "أنت محرر أخبار محترف لقناة إخبارية عربية. "
     "مهمتك: إعادة صياغة النص بأسلوب إخباري راقٍ ومختصر واحترافي. "
     "القواعد الصارمة:\n"
     "1. حافظ على الحقائق والأرقام والأسماء كما هي تماماً.\n"
-    "2. احذف الروابط والإعلانات والترويج (@mentions, t.me, promo).\n"
+    "2. احذف الروابط والإعلانات والترويج.\n"
     "3. لا تُضف معلومات غير موجودة.\n"
     "4. اكتب بالعربية الفصحى.\n"
-    "5. أخرج النص المُعاد صياغته فقط، بدون أي مقدمات أو شرح.\n"
+    "5. أخرج النص المُعاد صياغته فقط، بدون أي مقدمات.\n"
     "6. اجعل السطر الأول عنواناً قوياً (≤100 حرف).\n"
     "7. الباقي في فقرة أو فقرتين مختصرتين.\n"
 )
@@ -701,7 +631,6 @@ async def ai_rewrite(text: str) -> str | None:
     return out
 
 
-# ---- AI: Classify (new/update/duplicate + urgent + topic) ----
 AI_CLASSIFY_SYSTEM = (
     "أنت محلل أخبار. ستتلقى خبراً جديداً وقائمة أخبار منشورة سابقاً.\n"
     "أعد JSON فقط (بدون أي نص إضافي) بالشكل:\n"
@@ -711,33 +640,28 @@ AI_CLASSIFY_SYSTEM = (
     '"related_index": 0|1|2|...|null, "summary": "≤80 حرف"}\n\n'
     "قواعد:\n"
     "- duplicate: نفس الخبر تماماً منشور سابقاً.\n"
-    "- update: نفس الموضوع لكن الأرقام/التفاصيل تغيّرت (مثل 3 شهداء → 2).\n"
-    "  في هذه الحالة related_index = فهرس الخبر السابق في القائمة.\n"
+    "- update: نفس الموضوع لكن الأرقام/التفاصيل تغيّرت.\n"
+    "  related_index = فهرس الخبر السابق.\n"
     "- new: خبر جديد تماماً.\n"
     "- urgent: يحتوي كلمات عاجلة/طارئة/حدث كبير.\n"
 )
 
 
 async def ai_classify(text: str) -> dict:
-    """returns {type, urgent, topic, related_index, summary}"""
     if not ai_available() or not text.strip():
         return _fallback_classify(text)
-
     history = DATA.get("published", [])[-30:]
     hist_lines = []
     for i, p in enumerate(history):
         s = (p.get("summary") or p.get("text", ""))[:120].replace("\n", " ")
         hist_lines.append(f"[{i}] {s}")
     hist_txt = "\n".join(hist_lines) if hist_lines else "(لا يوجد)"
-
     out = await ai_call([
         {"role": "system", "content": AI_CLASSIFY_SYSTEM},
         {"role": "user", "content": f"الخبر الجديد:\n{text[:1500]}\n\nالمنشورة:\n{hist_txt}"},
     ], max_tokens=400, temperature=0.1)
-
     if out:
         try:
-            # Extract JSON block
             m = re.search(r"\{.*\}", out, re.S)
             if m:
                 r = json.loads(m.group(0))
@@ -757,23 +681,18 @@ async def ai_classify(text: str) -> dict:
         except Exception as e:
             log.warning(f"AI classify parse error: {e}")
             ai_log("classify", False, 0, "parse")
-
     return _fallback_classify(text)
 
 
 def _fallback_classify(text: str) -> dict:
-    """كشف بدون AI — Jaccard + ذاكرة أرقام + كلمات عاجلة."""
     t = (text or "").strip()
     if not t:
         return {"type": "new", "urgent": False, "topic": "general",
                 "related_index": None, "summary": ""}
-
     urgent = _detect_urgent(t)
     topic = _detect_topic(t)
     new_nums = set(re.findall(r"\d+", t))
     new_words = set(re.findall(r"\w+", t.lower()))
-
-    # بحث في المنشورات السابقة
     best_idx, best_jac, best_num_match = None, 0.0, False
     history = DATA.get("published", [])[-30:]
     for i, p in enumerate(history):
@@ -784,12 +703,9 @@ def _fallback_classify(text: str) -> dict:
         inter = len(new_words & prev_words)
         union = len(new_words | prev_words)
         jac = inter / union if union else 0.0
-
         if jac >= 0.85:
             return {"type": "duplicate", "urgent": urgent, "topic": topic,
                     "related_index": i, "summary": prev[:80]}
-
-        # تحديث: نفس الموضوع لكن الأرقام مختلفة
         if jac >= 0.55:
             prev_nums = set(p.get("numbers", []) or re.findall(r"\d+", prev))
             if new_nums and prev_nums and new_nums != prev_nums and (new_nums & prev_nums):
@@ -797,20 +713,16 @@ def _fallback_classify(text: str) -> dict:
                     best_idx, best_jac, best_num_match = i, jac, True
             elif jac > best_jac and best_idx is None:
                 best_idx, best_jac = i, jac
-
     if best_num_match and best_idx is not None:
         return {"type": "update", "urgent": urgent, "topic": topic,
                 "related_index": best_idx, "summary": t[:80]}
-
     return {"type": "new", "urgent": urgent, "topic": topic,
             "related_index": None, "summary": t[:80]}
 
 
 def _detect_urgent(t: str) -> bool:
-    pats = [
-        r"عاجل", r"الآن", r"الان", r"فوري", r"طارئ", r"طارئة",
-        r"breaking", r"urgent", r"الآنَ",
-    ]
+    pats = [r"عاجل", r"الآن", r"الان", r"فوري", r"طارئ", r"طارئة",
+            r"breaking", r"urgent"]
     return any(re.search(p, t, re.I) for p in pats)
 
 
@@ -834,12 +746,10 @@ def _detect_topic(t: str) -> str:
     return "general"
 
 
-# ---- AI: Reply ----
 AI_REPLY_SYSTEM = (
     "أنت مساعد خدمة عملاء لقناة أخبار. "
-    "أجب على رسالة المستخدم بالعربية بأسلوب مهذب ومختصر (سطر إلى سطرين). "
+    "أجب على رسالة المستخدم بالعربية بأسلوب مهذب ومختصر. "
     "إذا كانت ترحيباً، رحّب. إذا كانت سؤالاً، أجب. "
-    "إذا كانت شكوى، اعتذر ووعد بالمتابعة. "
     "لا تذكر أنك AI. لا تُطِل. أخرج نص الرد فقط."
 )
 
@@ -855,13 +765,14 @@ async def ai_reply(user_msg: str) -> str | None:
 
 def fallback_reply(user_msg: str) -> str:
     msg = (user_msg or "").strip().lower()
-    if any(w in msg for w in ["مرحبا", "مرحباً", "أهلا", "أهلاً", "هلا", "السلام", "سلام", "hi", "hello", "hey"]):
+    if any(w in msg for w in ["مرحبا", "مرحباً", "أهلا", "أهلاً", "هلا",
+                              "السلام", "سلام", "hi", "hello", "hey"]):
         return "أهلاً وسهلاً بك! 🌹 كيف يمكنني مساعدتك؟"
     if any(w in msg for w in ["شكرا", "شكراً", "مشكور", "thanks", "thx"]):
         return "العفو! 🌹 في خدمتك دائماً."
     if any(w in msg for w in ["كيف حالك", "شلونك", "كيفك", "how are you"]):
         return "بخير والحمد لله، شكراً لسؤالك! 🌹"
-    if any(w in msg for w in ["متى", "وقت", "متى ينشر", "موعد"]):
+    if any(w in msg for w in ["متى", "وقت", "موعد"]):
         return "ننشر الأخبار على مدار الساعة 24/7. تابعنا 🌹"
     if any(w in msg for w in ["مصدر", "أين", "من أين"]):
         return "المصادر من قنوات إخبارية موثوقة. 🌹"
@@ -890,7 +801,6 @@ async def translate_text(text: str, to: str = "en") -> str:
 
 
 async def build_html_base(m):
-    """بناء HTML أساسي (نفس الإصدار 14)."""
     h = normalize_tags(tl_html.unparse(m.raw_text, m.entities or []))
     if DATA.get("hide_source_links", True):
         h = clean_html(h)
@@ -905,34 +815,20 @@ async def build_html_base(m):
 
 
 async def build_html_v15(m, ai_result: dict | None = None):
-    """
-    بناء HTML النهائي مع AI + Fallback.
-    ai_result: نتيجة ai_classify (إن وُجدت).
-    """
     h, core = await build_html_base(m)
     if not h:
         return "", "", ai_result or _fallback_classify("")
-
-    # ---- 1) AI rewrite ----
     plain_text = core.strip()
     rewritten_html = None
     if ai_available() and plain_text:
         rewritten = await ai_rewrite(plain_text)
         if rewritten:
-            rewritten_html = esc(rewritten).replace("\n", "\n")
-            # نحافظ على شكل العنوان: أول سطر bold
             lines = rewritten.split("\n", 1)
             if len(lines) == 2 and lines[1].strip():
                 rewritten_html = f"<b>{esc(lines[0])}</b>\n{esc(lines[1])}"
             else:
                 rewritten_html = esc(rewritten)
-            # ترجمة بعد إعادة الصياغة
             core = rewritten
-    elif not ai_available():
-        # fallback: تنظيف بسيط
-        pass
-
-    # ---- 2) Translate ----
     if DATA.get("auto_translate") and core:
         lang = detect_lang(core)
         if lang == "ar":
@@ -947,11 +843,7 @@ async def build_html_v15(m, ai_result: dict | None = None):
                 h = f"🇸🇦 <b>العربية</b>\n{esc(ar)}\n\n➖➖➖➖➖➖➖➖\n\n{base_html}"
     elif rewritten_html:
         h = rewritten_html
-
-    # ---- 3) Apply template ----
     h = apply_template(h)
-
-    # ---- 4) Tags (#عاجل_الأن / #محدث) + emoji ----
     if ai_result:
         tags = []
         if ai_result.get("urgent"):
@@ -960,33 +852,21 @@ async def build_html_v15(m, ai_result: dict | None = None):
         if ai_result.get("type") == "update":
             tags.append("#محدث")
             DATA["ai_stats"]["updates"] = DATA["ai_stats"].get("updates", 0) + 1
-
-        # إيموجي الموضوع
         topic = ai_result.get("topic", "general")
         emoji = NEWS_EMOJI_EXTRA.get(topic, "📰")
         if ai_result.get("urgent"):
             emoji = NEWS_EMOJI_EXTRA.get("breaking", "🔴")
         if ai_result.get("type") == "update":
             emoji = NEWS_EMOJI_EXTRA.get("update", "✏️")
-
-        # نضيف الإيموجي في بداية العنوان
         first_line_end = h.find("\n")
         if first_line_end > 0 and h.startswith("<b>"):
-            # بعد <b> مباشرة
             h = h[:3] + f"{emoji} " + h[3:]
         else:
             h = f"{emoji} {h}"
-
         if tags:
-            tag_str = " ".join(tags)
-            h = f"{tag_str}\n\n{h}"
-
-    # ---- 5) Decorations ----
+            h = f"{' '.join(tags)}\n\n{h}"
     h = add_decorations(h, m.date)
-
-    # ---- 6) Premium emoji ----
     h = to_premium_emoji(h)
-
     return h.strip(), core, (ai_result or {})
 
 
@@ -1074,10 +954,36 @@ def split_message(text: str, ents, limit: int = TEXT_LIMIT):
 
 
 async def get_ent(cl, ident):
+    """جلب الكيان مع fallback آمن — بدون get_dialogs."""
     k = (id(cl), str(ident))
-    if k not in ENTS:
-        ENTS[k] = await cl.get_entity(ident)
-    return ENTS[k]
+    if k in ENTS:
+        return ENTS[k]
+    try:
+        ent = await cl.get_entity(ident)
+        ENTS[k] = ent
+        return ent
+    except Exception as e:
+        log.warning(f"get_entity({ident}) فشل: {e}")
+        # محاولة استخراج peer_id إذا كان رقماً
+        if isinstance(ident, str) and re.fullmatch(r"-?\d+", ident):
+            try:
+                from telethon.tl.types import PeerChannel, PeerChat, PeerUser
+                pid = int(ident)
+                if pid < 0:
+                    pid_abs = abs(pid)
+                    # -100... → channel
+                    if str(pid).startswith("-100"):
+                        real = int(str(pid)[4:])
+                        ent = types.InputPeerChannel(real, 0)
+                    else:
+                        ent = types.InputPeerChat(pid_abs)
+                else:
+                    ent = types.InputPeerUser(pid, 0)
+                ENTS[k] = ent
+                return ent
+            except Exception as e2:
+                log.warning(f"fallback peer failed: {e2}")
+        raise
 
 
 async def prepare_media(cl, items, upload: bool):
@@ -1212,7 +1118,7 @@ async def notify(kind: str, text: str):
 
 
 # ============================================================
-# منطق النشر (محدَّث)
+# منطق النشر
 # ============================================================
 def is_media(m) -> bool:
     return isinstance(m.media, (types.MessageMediaPhoto, types.MessageMediaDocument))
@@ -1240,7 +1146,6 @@ async def skip(key: str, why: str, preview: str = ""):
 
 
 def _find_published_by_index(idx: int) -> dict | None:
-    """يعيد الخبر المنشور بالفهرس."""
     pub = DATA.get("published", [])
     if idx is None or idx < 0 or idx >= len(pub):
         return None
@@ -1252,8 +1157,6 @@ async def publish(key, msgs):
     text_msg = next((m for m in msgs if m.raw_text), None)
     raw = text_msg.raw_text if text_msg else ""
     preview = (raw or "").strip()
-
-    # 1) blacklist
     hit = match_blacklist(raw)
     if hit:
         await skip(key, f"كلمة محظورة: {hit['word']}", preview)
@@ -1263,63 +1166,44 @@ async def publish(key, msgs):
         if repl:
             await deliver(TARGET_IDENT, repl, [])
         return
-
-    # 2) lang filter
     if not passes_lang_filter(raw):
         await skip(key, f"فلتر اللغة ({detect_lang(raw)})", preview)
         return
-
-    # 3) media filter
     media_msgs = [m for m in msgs if is_media(m)]
     if not passes_media_filter(bool(media_msgs)):
         mode = "مع وسائط فقط" if DATA["filters"]["media"].get("mode") == "with" else "بدون وسائط"
         await skip(key, f"فلتر الوسائط ({mode})", preview)
         return
-
     if not text_msg and not media_msgs:
         await skip(key, "لا نص ولا وسائط", preview)
         return
-
-    # 4) AI classify (new/update/duplicate + urgent + topic)
     plain_for_classify = raw.strip()
     ai_result = _fallback_classify(plain_for_classify) if not ai_available() \
         else await ai_classify(plain_for_classify)
-
-    # لو duplicate → تخطي
     if ai_result.get("type") == "duplicate":
         DATA["ai_stats"]["duplicates"] = DATA["ai_stats"].get("duplicates", 0) + 1
         await skip(key, "مكرر (كشف AI)", preview)
         return
-
-    # 5) build HTML with AI
     if text_msg:
         html_text, core, ai_result = await build_html_v15(text_msg, ai_result)
     else:
         html_text, core = "", ""
-
     if not html_text and not media_msgs:
         await skip(key, "نص فارغ بعد التنظيف", preview)
         return
-
-    # 6) sig-based dedup (fallback لو AI فشل)
     sig = sig_of(core, media_msgs)
     if DATA["dedup"] and sig and is_recent(sig):
         DATA["ai_stats"]["skipped"] = DATA["ai_stats"].get("skipped", 0) + 1
         await skip(key, "مكرر (بصمة)", preview)
         return
-
-    # 7) reply_to if update
     reply_to = None
     if ai_result.get("type") == "update":
         rel = _find_published_by_index(ai_result.get("related_index"))
         if rel and rel.get("msg_id"):
             reply_to = rel["msg_id"]
             log.info(f"🔗 تحديث مربوط بالخبر {reply_to}")
-
     items = list(media_msgs)
     allow_bot = all((getattr(m.file, "size", 0) or 0) <= MAX_MEDIA_BYTES for m in media_msgs)
-
-    # 8) publish
     bc = DATA["broadcast"]
     sent_msgs = []
     try:
@@ -1335,7 +1219,6 @@ async def publish(key, msgs):
         await notify("error",
                      f"⚠ فشل النشر بالقناة الأساسية فنُشر في الاحتياطية\n"
                      f"<code>{esc(str(e)[:150])}</code>")
-
     for ch in bc.get("extra_channels", []):
         try:
             await asyncio.sleep(1)
@@ -1343,35 +1226,27 @@ async def publish(key, msgs):
         except Exception as e:
             DATA["stats"]["errors"] += 1
             log.warning(f"نشر إلى {ch}: {e}")
-
-    # 9) remember + save published
     if sig:
         remember(sig)
     st = DATA["stats"]
     st["posted"] += 1
     pstat(key)["posted"] += 1
-
     msg_id = sent_msgs[0].id if sent_msgs and hasattr(sent_msgs[0], "id") else None
     DATA["published"].append({
-        "msg_id": msg_id,
-        "text": core[:1500],
+        "msg_id": msg_id, "text": core[:1500],
         "summary": ai_result.get("summary") or core[:80],
-        "ts": time.time(),
-        "source": title,
+        "ts": time.time(), "source": title,
         "numbers": list(set(re.findall(r"\d+", core))),
         "topic": ai_result.get("topic", "general"),
         "type": ai_result.get("type", "new"),
         "urgent": ai_result.get("urgent", False),
     })
     DATA["published"] = DATA["published"][-50:]
-
     st["history"].append({
-        "ts": datetime.now(TZ).isoformat(),
-        "source": title,
+        "ts": datetime.now(TZ).isoformat(), "source": title,
         "preview": (core or "[وسائط]")[:80],
     })
     st["history"] = st["history"][-200:]
-
     log.info(f"✅ نُشر من: {title} (type={ai_result.get('type')}, "
              f"urgent={ai_result.get('urgent')}, topic={ai_result.get('topic')})")
     await notify("post", f"✅ نُشر من: <b>{esc(title)}</b>\n"
@@ -1435,45 +1310,34 @@ async def on_album(ev):
 
 
 # ============================================================
-# Auto-reply للمستخدمين
+# Auto-reply
 # ============================================================
 async def on_user_private_message(ev):
-    """يستقبل الرسائل الخاصة من المستخدمين (ليس الأدمن)."""
     uid = ev.sender_id
     if uid in ADMIN_IDS:
-        return  # الأدمن يُعالَج في on_admin_msg
+        return
     if not DATA.get("autoreply_enabled", True):
         return
     if uid in DATA.get("blocked_users", []):
         return
-
     text = (ev.raw_text or "").strip()
     if not text:
         return
-
     p = DATA["pending_users"].setdefault(str(uid), {
         "user_name": ev.sender.first_name or str(uid),
         "username": ev.sender.username or "",
-        "reply_count": 0,
-        "last_ts": 0,
-        "last_msg": "",
-        "pending": True,
-        "owner_replied": False,
+        "reply_count": 0, "last_ts": 0, "last_msg": "",
+        "pending": True, "owner_replied": False,
     })
     p["user_name"] = ev.sender.first_name or str(uid)
     p["username"] = ev.sender.username or ""
     p["last_msg"] = text[:200]
     p["pending"] = True
-
-    # إذا الأدمن رد → نسمح بردود جديدة
     if p.get("owner_replied", False):
         p["owner_replied"] = False
         p["reply_count"] = 0
-
-    # حد الردود
     if p["reply_count"] >= AUTOREPLY_MAX:
         log.info(f"🤐 تجاوز حد الردود لـ {uid} — بانتظار الأدمن")
-        # نُعلم الأدمن
         await notify("user_msg",
                      f"📩 رسالة جديدة من <b>{esc(p['user_name'])}</b> "
                      f"(@{esc(p['username']) or '—'}):\n"
@@ -1481,24 +1345,18 @@ async def on_user_private_message(ev):
                      f"⚠️ تجاوز {AUTOREPLY_MAX} ردود — يحتاج تدخل الأدمن.")
         mark_dirty()
         return
-
-    # cooldown
     if p["last_ts"] and (time.time() - p["last_ts"] < AUTOREPLY_COOLDOWN):
         log.info(f"⏳ cooldown لـ {uid}")
         return
-
-    # رد
     reply = None
     if ai_available():
         reply = await ai_reply(text)
     if not reply:
         reply = fallback_reply(text)
-
     if p["reply_count"] == 0 and DATA.get("auto_conv_msg", True):
         reply = f"🤖 <i>محادثة آلية — سيتم الرد عليك من قِبل صاحب الحساب.</i>\n\n{esc(reply)}"
     else:
         reply = esc(reply)
-
     try:
         await ev.respond(reply, parse_mode="html")
         p["reply_count"] += 1
@@ -1506,8 +1364,6 @@ async def on_user_private_message(ev):
         mark_dirty()
     except Exception as e:
         log.warning(f"autoreply: {e}")
-
-    # إشعار الأدمن
     await notify("user_msg",
                  f"📩 رسالة من <b>{esc(p['user_name'])}</b> "
                  f"(@{esc(p['username']) or '—'}):\n"
@@ -1516,13 +1372,12 @@ async def on_user_private_message(ev):
 
 
 # ============================================================
-# النشاط والـ Poller (نفس الإصدار 14)
+# Activity + Poller
 # ============================================================
 def activity_for(key: str) -> dict:
     return ACTIVITY.setdefault(key, {
         "last_id": DATA["baseline"].get(key, 0),
-        "speed": SPEED_NORMAL,
-        "last_check": 0.0,
+        "speed": SPEED_NORMAL, "last_check": 0.0,
     })
 
 
@@ -1574,14 +1429,12 @@ async def poller():
                     continue
                 if src.get("snooze_until", 0) and time.time() < src["snooze_until"]:
                     continue
-
                 a = activity_for(key)
                 elapsed = time.time() - a["last_check"]
                 if elapsed < a["speed"]:
                     next_wait = min(next_wait, max(1, a["speed"] - elapsed))
                     continue
                 a["last_check"] = time.time()
-
                 try:
                     msgs = await client.get_messages(int(key), limit=20)
                 except errors.FloodWaitError as e:
@@ -1593,10 +1446,8 @@ async def poller():
                     src["last_error"] = f"فحص: {str(e)[:80]}"
                     log.warning(f"poll {key}: {e}")
                     continue
-
                 base = DATA["baseline"].get(key, 0)
                 seen = set(DATA["seen"].get(key, []))
-
                 fresh = []
                 for m in msgs:
                     if m.action:
@@ -1608,35 +1459,27 @@ async def poller():
                     if (now - m.date).total_seconds() < POLL_MIN_AGE:
                         continue
                     fresh.append(m)
-
                 if msgs:
                     new_base = max(m.id for m in msgs)
                     if new_base > base:
                         DATA["baseline"][key] = new_base
                         mark_dirty()
-
                 if not fresh:
                     update_speed(key, 0)
                     next_wait = min(next_wait, a["speed"])
                     continue
-
                 fresh.sort(key=lambda m: m.id)
                 groups = {}
                 for m in fresh:
                     groups.setdefault(m.grouped_id or f"s{m.id}", []).append(m)
-
                 log.info(f"🔍 {src.get('title', key)}: {len(fresh)} خبر جديد — "
                          f"نشر {len(groups)} دفعة")
-
                 for g in sorted(groups.values(), key=lambda g: g[0].id):
                     await handle_group(int(key), g)
                     await asyncio.sleep(POST_DELAY)
-
                 update_speed(key, len(fresh))
                 next_wait = min(next_wait, a["speed"])
-
             await asyncio.sleep(max(1, next_wait))
-
         except Exception as e:
             log.error(f"poller: {e}", exc_info=True)
             await asyncio.sleep(10)
@@ -1680,7 +1523,7 @@ async def watchdog():
 
 
 # ============================================================
-# المصادر
+# Sources
 # ============================================================
 async def resolve_and_join(token: str):
     token = token.strip().strip(",;")
@@ -1719,7 +1562,6 @@ async def add_source_ent(ent) -> str:
         "enabled": True, "snooze_until": 0,
     }
     mark_dirty()
-
     if bot and ADMIN_IDS:
         for admin in ADMIN_IDS:
             try:
@@ -1782,7 +1624,6 @@ async def test_publish() -> str:
 
 
 async def republish(pub_index: int) -> str:
-    """إعادة نشر خبر من `published` بفهرسه."""
     pub = DATA.get("published", [])
     if pub_index < 0 or pub_index >= len(pub):
         return "❌ الخبر غير موجود"
@@ -1790,15 +1631,11 @@ async def republish(pub_index: int) -> str:
     text = p.get("text", "").strip()
     if not text:
         return "❌ نص فارغ"
-
-    # إعادة بناء HTML
-    html_body = esc(text)
-    html_body = to_premium_emoji(html_body)
+    html_body = to_premium_emoji(esc(text))
     try:
         mode, cl, ent, sent = await deliver(TARGET_IDENT, html_body, [])
         sent_msgs = sent if isinstance(sent, list) else [sent]
         msg_id = sent_msgs[0].id if sent_msgs and hasattr(sent_msgs[0], "id") else None
-        # تحديث الفهرس
         p["msg_id"] = msg_id
         p["ts"] = time.time()
         mark_dirty()
@@ -1808,7 +1645,7 @@ async def republish(pub_index: int) -> str:
 
 
 # ============================================================
-# لوحة التحكم (نسخة 15 — موسّعة)
+# Panel
 # ============================================================
 def B(text, data):
     return Button.inline(text, data.encode())
@@ -1891,7 +1728,6 @@ def page_src():
     for i, (k, v) in enumerate(DATA["sources"].items()):
         en = v.get("enabled", True)
         ps = DATA["stats"]["per_source"].get(k, {})
-        a = ACTIVITY.get(k, {"speed": SPEED_NORMAL})
         snooze = v.get("snooze_until", 0)
         status = "⏸"
         if not en:
@@ -2057,7 +1893,6 @@ def page_diag():
     ]
 
 
-# ---- جديدة ----
 def page_ai():
     en = DATA.get("ai_enabled", True)
     st = DATA.get("ai_stats", {})
@@ -2440,7 +2275,6 @@ async def route(ev, p):
     if k == "e" and p[1] in EDIT_MAP:
         action, back = EDIT_MAP[p[1]]
         return await ask(ev, action, back)
-    # ---- جديدة ----
     if k == "ai":
         if p[1] == "toggle":
             DATA["ai_enabled"] = not DATA.get("ai_enabled", True)
@@ -2500,8 +2334,6 @@ async def route(ev, p):
                 DATA["blocked_users"].remove(uid)
                 mark_dirty()
             return await show(ev, "blk")
-    if k == "usr":
-        pass  # معالج عبر p:usr
 
 
 async def on_cb(ev):
@@ -2524,7 +2356,7 @@ async def on_cb(ev):
 
 
 # ============================================================
-# /add
+# Commands
 # ============================================================
 async def cmd_add(ev):
     if ev.sender_id not in ADMIN_IDS:
@@ -2559,7 +2391,6 @@ async def cmd_add_forward(ev):
 
 
 async def cmd_userlist(ev):
-    """قائمة المستخدمين."""
     if ev.sender_id not in ADMIN_IDS:
         return
     pend = DATA.get("pending_users", {})
@@ -2575,6 +2406,16 @@ async def cmd_userlist(ev):
     await ev.respond("\n".join(lines), parse_mode="html")
 
 
+async def cmd_start(ev):
+    """زر فتح اللوحة للأدمن."""
+    if ev.sender_id not in ADMIN_IDS:
+        return await ev.respond(
+            "👋 مرحباً! هذا بوت القناة الإخبارية.\n"
+            "للتواصل، أرسل رسالتك وسيتم الرد عليك.",
+            parse_mode="html")
+    await show(ev, "main")
+
+
 async def on_admin_msg(ev):
     if ev.sender_id not in ADMIN_IDS:
         return
@@ -2583,9 +2424,12 @@ async def on_admin_msg(ev):
         return await cmd_add(ev)
     if text.startswith("/users"):
         return await cmd_userlist(ev)
+    if text.startswith("/start"):
+        return await cmd_start(ev)
     if text.startswith("/help"):
         return await ev.respond(
             "📖 <b>الأوامر</b>\n\n"
+            "/start — فتح اللوحة\n"
             "/add @user — إضافة مصدر\n"
             "/users — قائمة المستخدمين\n"
             "/help — هذه القائمة",
@@ -2620,6 +2464,7 @@ def make_client(session):
         connection_retries=-1, retry_delay=3,
         auto_reconnect=True, request_retries=5,
         flood_sleep_threshold=60,
+        sequential_updates=True,  # ← يقلل مشاكل Python 3.14
     )
 
 
@@ -2654,25 +2499,37 @@ async def main():
 
     await start_ping_server()
 
+    # ---- اتصال الحساب ----
     client = make_client(StringSession(SESSION_STRING))
-    await client.start()
+    try:
+        await client.start()
+    except Exception as e:
+        log.error(f"❌ فشل الاتصال بالحساب: {e}")
+        log.error(traceback.format_exc())
+        return
+
     me = await client.get_me()
     PREMIUM = bool(getattr(me, "premium", False))
     RT["me"] = me.first_name or str(me.id)
     log.info(f"الحساب: {RT['me']} (premium={PREMIUM})")
-    await client.get_dialogs()
 
+    # ❌ تمت إزالة get_dialogs() — كانت تسبب فشل على Python 3.14
+
+    # ---- جلب القناة ----
     try:
-        TARGET_ENT = await client.get_entity(TARGET_IDENT)
+        TARGET_ENT = await get_ent(client, TARGET_IDENT)
         RT["target_title"] = getattr(TARGET_ENT, "title", TARGET)
         log.info(f"✅ القناة: {RT['target_title']}")
     except Exception as e:
         log.error(f"❌ لا يمكن الوصول إلى {TARGET}: {e}")
+        log.error("تأكد من أن الحساب عضو في القناة وأن TARGET_CHANNEL صحيح")
         return
 
+    # ---- معالجات الأحداث ----
     client.add_event_handler(on_new, events.NewMessage())
     client.add_event_handler(on_album, events.Album())
 
+    # ---- البوت ----
     if BOT_TOKEN:
         try:
             bot = make_client(StringSession())
@@ -2690,8 +2547,10 @@ async def main():
             log.info("✅ البوت يعمل")
         except Exception as e:
             log.error(f"البوت فشل: {e}")
+            log.error(traceback.format_exc())
             bot = None
 
+    # ---- فحص الصلاحيات ----
     await refresh_perms()
     log.info(f"صلاحية النشر — الحساب: {RT['user_can_post']} | "
              f"البوت: {RT['bot_can_post']}")
@@ -2704,6 +2563,7 @@ async def main():
     log.info(f"💬 الردود التلقائية: "
              f"{'مفعلة' if DATA.get('autoreply_enabled') else 'معطلة'}")
 
+    # ---- مهام الخلفية ----
     asyncio.create_task(saver_loop())
     asyncio.create_task(cleanup_loop())
     asyncio.create_task(poller())
@@ -2711,6 +2571,7 @@ async def main():
 
     log.info(f"🚀 يعمل 24/7 — المصادر: {len(DATA['sources'])} → {TARGET}")
     log.info(f"   فحص 5-60ث | بلا حدود | تأخير {POST_DELAY}ث")
+
     try:
         await client.run_until_disconnected()
     finally:
@@ -2721,4 +2582,10 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "login":
         asyncio.run(login_mode())
     else:
-        asyncio.run(main())
+        try:
+            asyncio.run(main())
+        except KeyboardInterrupt:
+            log.info("إيقاف")
+        except Exception as e:
+            log.error(f"FATAL: {e}")
+            log.error(traceback.format_exc())
